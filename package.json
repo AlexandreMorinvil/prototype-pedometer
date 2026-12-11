@@ -1,0 +1,14 @@
+{
+  "name": "pedometer-prototype",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Clean-room pedometer prototype with multi-device offline sync, SQLite storage, and Capacitor Android support.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
