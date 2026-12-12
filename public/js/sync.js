@@ -2,7 +2,7 @@
  * Offline-first store + bidirectional sync engine (IndexedDB outbox push,
  * delta pull, optimistic local updates, and live SSE listener).
  */
-import { normalizeDayEntry } from '../shared/pedometer-calendar.js';
+import { emptyHourlyArray, normalizeDayEntry } from '../shared/pedometer-calendar.js';
 import { getConnectionConfig, resolveBaseUrl, saveConnectionConfig } from './config.js';
 import {
   apiRequest,
@@ -174,8 +174,14 @@ export function createSyncStore(options = {}) {
     for (const fn of statusListeners) fn(snapshot);
   }
 
-  function emitRemoteChange() {
-    for (const fn of remoteChangeListeners) fn(viewDoc);
+  async function emitRemoteChange(details = null) {
+    const tasks = [];
+    for (const fn of remoteChangeListeners) {
+      tasks.push(Promise.resolve().then(() => fn(viewDoc, details)).catch(() => {}));
+    }
+    if (tasks.length) {
+      await Promise.all(tasks);
+    }
   }
 
   function setStatus(nextStatus, errMsg = null) {
@@ -222,6 +228,22 @@ export function createSyncStore(options = {}) {
     const batch = [...outbox];
     const previousRev = lastSyncedRev;
 
+    // Capture optimistic state of items pushed in this batch to distinguish
+    // genuine remote edits from echoes of this device's own push.
+    const pushedEntrySnapshots = new Map();
+    const pushedSettingSections = new Map();
+    for (const m of batch) {
+      if (m.type === 'entry.patch' && m.dateKey) {
+        pushedEntrySnapshots.set(m.dateKey, viewDoc.entries[m.dateKey] ? deepClone(viewDoc.entries[m.dateKey]) : null);
+      } else if (m.type === 'entry.delete' && m.dateKey) {
+        pushedEntrySnapshots.set(m.dateKey, null);
+      } else if (m.type === 'settings.patch' && m.sections) {
+        for (const section of Object.keys(m.sections)) {
+          pushedSettingSections.set(section, viewDoc.settings[section] !== undefined ? deepClone(viewDoc.settings[section]) : null);
+        }
+      }
+    }
+
     try {
       const res = await postSync(
         {
@@ -247,15 +269,36 @@ export function createSyncStore(options = {}) {
 
       const entryChanges = res.changes?.entries || [];
       const settingChanges = res.changes?.settings || [];
+      const remoteEntryChanges = [];
+      const remoteSettingChanges = [];
+
       for (const e of entryChanges) {
-        if (e.deletedAt || !e.data || Object.keys(e.data).length === 0) {
+        const isDeleted = Boolean(e.deletedAt || !e.data || Object.keys(e.data).length === 0);
+        if (isDeleted) {
           delete baseDoc.entries[e.dateKey];
         } else {
           baseDoc.entries[e.dateKey] = e.data;
         }
+
+        if (!pushedEntrySnapshots.has(e.dateKey)) {
+          remoteEntryChanges.push(e);
+        } else {
+          const pushed = pushedEntrySnapshots.get(e.dateKey);
+          const sameAsPushed = isDeleted
+            ? pushed === null
+            : (pushed !== null && JSON.stringify(normalizeDayEntry(pushed)) === JSON.stringify(normalizeDayEntry(e.data)));
+          if (!sameAsPushed) {
+            remoteEntryChanges.push(e);
+          }
+        }
       }
       for (const s of settingChanges) {
         baseDoc.settings[s.section] = s.value;
+        if (!pushedSettingSections.has(s.section)) {
+          remoteSettingChanges.push(s);
+        } else if (JSON.stringify(pushedSettingSections.get(s.section)) !== JSON.stringify(s.value)) {
+          remoteSettingChanges.push(s);
+        }
       }
 
       lastSyncedRev = res.serverRev;
@@ -268,7 +311,13 @@ export function createSyncStore(options = {}) {
       const receivedRemoteData = (entryChanges.length > 0 || settingChanges.length > 0)
         && (res.serverRev > previousRev || batch.length === 0);
       if (receivedRemoteData) {
-        emitRemoteChange();
+        await emitRemoteChange({
+          entryChanges,
+          remoteEntryChanges,
+          settingChanges,
+          remoteSettingChanges,
+          serverRev: res.serverRev,
+        });
       }
 
       return true;
@@ -573,6 +622,210 @@ export function createSyncStore(options = {}) {
       remoteChangeListeners.add(fn);
       return () => remoteChangeListeners.delete(fn);
     },
+    destroy,
+  };
+}
+
+// --- Native SQLite <-> IndexedDB <-> Server Reconciliation Helpers ---
+
+function hourlyArraysEqual(a, b) {
+  if (!a || !b) return false;
+  for (let i = 0; i < 24; i += 1) {
+    if ((a.hourlySteps?.[i] || 0) !== (b.hourlySteps?.[i] || 0)) return false;
+    if ((a.hourlyDurationMs?.[i] || 0) !== (b.hourlyDurationMs?.[i] || 0)) return false;
+  }
+  return true;
+}
+
+function hasAnyHigherHour(candidate, existing) {
+  for (let i = 0; i < 24; i += 1) {
+    if ((candidate.hourlySteps?.[i] || 0) > (existing.hourlySteps?.[i] || 0)) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure reconciliation plan between Native Android SQLite `hourly_steps` days
+ * and IndexedDB/Server `docEntries`.
+ *
+ * Rules:
+ * - If native has a day missing from IndexedDB (with steps > 0), commit to store/server.
+ * - If native has higher sensor totals (or longer active duration at equal steps) than IndexedDB:
+ *   - For today: always commit upward (including new steps accumulated after a manual edit).
+ *   - For past days: commit upward unless IndexedDB holds a remote manual edit (`pedometerSource === 'manual'`).
+ * - If IndexedDB holds a past-day manual edit that differs from native SQLite, schedule a native replace.
+ * - If IndexedDB holds historical days missing from native SQLite, schedule additive import into native SQLite.
+ */
+export function reconcileNativeHistory({ nativeDays = [], docEntries = {}, todayDateKey = '' }) {
+  const toCommitToStore = {};
+  const toImportIntoNative = [];
+  const toReplaceInNative = [];
+
+  const nativeByDate = new Map();
+  for (const raw of nativeDays || []) {
+    if (!raw?.dateKey) continue;
+    nativeByDate.set(raw.dateKey, normalizeDayEntry(raw));
+  }
+
+  for (const [dateKey, nativeNorm] of nativeByDate.entries()) {
+    const rawExisting = docEntries?.[dateKey];
+    const existing = rawExisting ? normalizeDayEntry(rawExisting) : null;
+
+    if (!existing) {
+      if (nativeNorm.steps > 0) {
+        toCommitToStore[dateKey] = nativeNorm;
+      }
+      continue;
+    }
+
+    const isToday = Boolean(todayDateKey && dateKey === todayDateKey);
+    const isManual = existing.pedometerSource === 'manual';
+
+    if (isManual && !isToday) {
+      if (!hourlyArraysEqual(nativeNorm, existing)) {
+        toReplaceInNative.push({
+          dateKey,
+          hourlySteps: [...existing.hourlySteps],
+          hourlyDurationMs: [...existing.hourlyDurationMs],
+        });
+      }
+      continue;
+    }
+
+    const nativeHasMore = nativeNorm.steps > existing.steps
+      || (nativeNorm.steps === existing.steps && nativeNorm.activeDurationMs > existing.activeDurationMs)
+      || (!isManual && isToday && hasAnyHigherHour(nativeNorm, existing));
+
+    if (nativeHasMore) {
+      toCommitToStore[dateKey] = nativeNorm;
+    }
+  }
+
+  for (const [dateKey, rawEntry] of Object.entries(docEntries || {})) {
+    if (!rawEntry || typeof rawEntry !== 'object') continue;
+    if (nativeByDate.has(dateKey)) continue;
+    const norm = normalizeDayEntry(rawEntry);
+    if (norm.steps > 0) {
+      toImportIntoNative.push({ dateKey, ...norm });
+    }
+  }
+
+  return { toCommitToStore, toImportIntoNative, toReplaceInNative };
+}
+
+/**
+ * Applies genuine remote server entry updates/deletes down into Native Android SQLite
+ * so desktop/other-device edits stay 100% consistent with on-device storage.
+ */
+export async function applyRemoteEntryChangesToNative(nativeBridge, remoteEntryChanges = []) {
+  if (!nativeBridge?.isNativeAndroid?.() || !Array.isArray(remoteEntryChanges) || remoteEntryChanges.length === 0) {
+    return 0;
+  }
+  let applied = 0;
+  for (const change of remoteEntryChanges) {
+    if (!change?.dateKey) continue;
+    const isDeleted = Boolean(change.deletedAt || !change.data || Object.keys(change.data).length === 0);
+    if (isDeleted) {
+      await nativeBridge.replaceNativeDayHourly(change.dateKey, emptyHourlyArray(), emptyHourlyArray());
+    } else {
+      const norm = normalizeDayEntry(change.data);
+      await nativeBridge.replaceNativeDayHourly(change.dateKey, norm.hourlySteps, norm.hourlyDurationMs);
+    }
+    applied += 1;
+  }
+  return applied;
+}
+
+/**
+ * Throttles live step ticks to the sync outbox:
+ * - Flushes immediately when step delta >= `stepThreshold` (default 20 steps)
+ *   or when the calendar date changes.
+ * - Otherwise flushes on a max-wait timer (`intervalMs`, default 30,000 ms).
+ * - Exposes `flush()` for STOP, manual edit, app pause, or manual sync trigger.
+ */
+export function createLiveStepSyncThrottler({
+  stepThreshold = 20,
+  intervalMs = 30_000,
+  onCommit,
+} = {}) {
+  let baselineDateKey = null;
+  let baselineSteps = 0;
+  let pending = null;
+  let timer = null;
+
+  function clearTimer() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  async function flush() {
+    clearTimer();
+    if (!pending) return false;
+    const { dateKey, entry } = pending;
+    pending = null;
+    baselineDateKey = dateKey;
+    baselineSteps = entry.steps;
+    if (typeof onCommit === 'function') {
+      await onCommit(dateKey, entry);
+    }
+    return true;
+  }
+
+  function seed(dateKey, steps = 0) {
+    baselineDateKey = dateKey;
+    baselineSteps = Math.max(0, Math.floor(Number(steps) || 0));
+  }
+
+  function cancel(dateKey = null, nextSteps = null) {
+    clearTimer();
+    if (!dateKey || pending?.dateKey === dateKey) {
+      pending = null;
+    }
+    if (dateKey && nextSteps != null) {
+      seed(dateKey, nextSteps);
+    }
+  }
+
+  function record(dateKey, entry) {
+    const normalized = normalizeDayEntry(entry || {});
+    if (pending && pending.dateKey !== dateKey) {
+      flush().catch(() => {});
+    }
+
+    pending = { dateKey, entry: normalized };
+
+    const crossedThreshold = baselineDateKey !== dateKey
+      || Math.abs(normalized.steps - baselineSteps) >= stepThreshold;
+
+    if (crossedThreshold) {
+      return flush();
+    }
+
+    if (!timer) {
+      timer = setTimeout(() => {
+        flush().catch(() => {});
+      }, intervalMs);
+    }
+    return Promise.resolve(false);
+  }
+
+  function hasPending() {
+    return pending !== null;
+  }
+
+  function destroy() {
+    clearTimer();
+    pending = null;
+  }
+
+  return {
+    seed,
+    record,
+    cancel,
+    flush,
+    hasPending,
     destroy,
   };
 }

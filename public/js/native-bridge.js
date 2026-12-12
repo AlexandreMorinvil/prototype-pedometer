@@ -1,11 +1,10 @@
 /**
  * Unified Native Capacitor Pedometer Bridge + Browser Dev Simulator.
  *
- * When running inside Capacitor Android (`window.Capacitor.isNativePlatform()`),
- * calls are forwarded to `window.Capacitor.Plugins.Pedometer` matching the
- * Phase 5 native contract. When running in a desktop/mobile browser, a full
- * in-memory Dev Simulator provides live simulated walking, capability presets,
- * permission mocks, sensor health warnings, and midnight rollover testing.
+ * When running inside Capacitor Android (`isCapacitorNative() === true`),
+ * calls are forwarded strictly to `window.Capacitor.Plugins.Pedometer` and
+ * `@capacitor/app` (`window.Capacitor.Plugins.App`).
+ * The Browser Dev Simulator is active ONLY when `!isCapacitorNative()`.
  */
 import {
   emptyHourlyArray,
@@ -19,13 +18,74 @@ import {
 } from '../shared/pedometer-settings.js';
 import { isCapacitorNative } from './config.js';
 
-function getPlugin() {
+function resolveCapacitor(overrideCap = null) {
+  if (overrideCap) return overrideCap;
   if (typeof window === 'undefined') return null;
-  return window.Capacitor?.Plugins?.Pedometer || null;
+  return window.Capacitor || null;
 }
 
-export function isNativeAndroid() {
-  return isCapacitorNative() && Boolean(getPlugin());
+function isNativeRuntime(overrideCap = null) {
+  if (overrideCap) {
+    try {
+      return Boolean(overrideCap.isNativePlatform?.());
+    } catch {
+      return false;
+    }
+  }
+  return isCapacitorNative();
+}
+
+function getPedometerPlugin(overrideCap = null) {
+  const cap = resolveCapacitor(overrideCap);
+  return cap?.Plugins?.Pedometer || null;
+}
+
+function getAppPlugin(overrideCap = null) {
+  const cap = resolveCapacitor(overrideCap);
+  return cap?.Plugins?.App || null;
+}
+
+export function isNativeAndroid(overrideCap = null) {
+  return isNativeRuntime(overrideCap);
+}
+
+/**
+ * Normalizes permission payloads from both native Java (`activityRecognitionGranted`,
+ * `exactAlarmsGranted`, `batteryOptimizationIgnored`) and simulator/web aliases
+ * (`activityRecognition`, `canScheduleExactAlarms`, `ignoringBatteryOptimizations`).
+ */
+export function normalizePermissionsStatus(raw = {}) {
+  const activityGranted = typeof raw.activityRecognitionGranted === 'boolean'
+    ? raw.activityRecognitionGranted
+    : raw.activityRecognition === 'granted';
+  const notificationsGranted = typeof raw.notificationsGranted === 'boolean'
+    ? raw.notificationsGranted
+    : raw.notifications === 'granted';
+  const exactAlarmsGranted = typeof raw.exactAlarmsGranted === 'boolean'
+    ? raw.exactAlarmsGranted
+    : Boolean(raw.canScheduleExactAlarms);
+  const batteryOptimizationIgnored = typeof raw.batteryOptimizationIgnored === 'boolean'
+    ? raw.batteryOptimizationIgnored
+    : Boolean(raw.ignoringBatteryOptimizations);
+
+  const activityRecognition = raw.activityRecognition
+    || (activityGranted ? 'granted' : 'prompt');
+  const notifications = raw.notifications
+    || (notificationsGranted ? 'granted' : 'prompt');
+
+  return {
+    activityRecognitionGranted: activityGranted,
+    notificationsGranted,
+    exactAlarmsGranted,
+    batteryOptimizationIgnored,
+    apiLevel: Number.isFinite(Number(raw.apiLevel)) ? Number(raw.apiLevel) : 35,
+    // Web UI convenience aliases
+    activityRecognition,
+    notifications,
+    canScheduleExactAlarms: exactAlarmsGranted,
+    ignoringBatteryOptimizations: batteryOptimizationIgnored,
+    ...(raw.status ? { status: raw.status } : {}),
+  };
 }
 
 function sensorNameForMode(mode, preferStepDetector) {
@@ -54,6 +114,7 @@ function createBrowserSimulator() {
       TRACKING_MODES.SOFTWARE_NORMAL,
       TRACKING_MODES.SOFTWARE_SAVING,
     ],
+    suggestStepDetectorOverride: false,
     apiLevel: 35,
   };
 
@@ -62,6 +123,7 @@ function createBrowserSimulator() {
     notifications: 'granted',
     canScheduleExactAlarms: true,
     ignoringBatteryOptimizations: true,
+    apiLevel: 35,
   };
 
   let trackingConfig = { ...defaultSettings().pedometerTracking };
@@ -85,12 +147,15 @@ function createBrowserSimulator() {
     return days.get(dateKey);
   }
 
-  function emitStepUpdate(dateKey = simTodayKey, deltaSteps = 0, deltaDurationMs = 0) {
+  function emitStepUpdate(dateKey = simTodayKey, deltaSteps = 0, deltaDurationMs = 0, hour = new Date().getHours()) {
     const day = ensureDay(dateKey);
     const payload = {
       dateKey,
+      hour,
       steps: day.steps,
+      todaySteps: day.steps,
       activeDurationMs: day.activeDurationMs,
+      todayDurationMs: day.activeDurationMs,
       hourlySteps: [...day.hourlySteps],
       hourlyDurationMs: [...day.hourlyDurationMs],
       deltaSteps,
@@ -110,6 +175,7 @@ function createBrowserSimulator() {
     const today = ensureDay(simTodayKey);
     return {
       isTracking,
+      serviceRunning: isTracking,
       trackingMode: trackingConfig.trackingMode,
       activeSensorName: sensorNameForMode(trackingConfig.trackingMode, trackingConfig.preferStepDetector),
       todayDateKey: simTodayKey,
@@ -162,7 +228,7 @@ function createBrowserSimulator() {
       pedometerSource: trackingConfig.trackingMode,
     });
     days.set(dateKey, normalized);
-    emitStepUpdate(dateKey, safeSteps, dur);
+    emitStepUpdate(dateKey, safeSteps, dur, safeHour);
     return normalized;
   }
 
@@ -171,7 +237,7 @@ function createBrowserSimulator() {
     simTodayKey = nextDateKey;
     ensureDay(simTodayKey);
     for (const cb of dateListeners) {
-      cb({ previousDateKey: prevDateKey, todayDateKey: simTodayKey });
+      cb({ previousDateKey: prevDateKey, todayDateKey: simTodayKey, newDateKey: simTodayKey, dateKey: simTodayKey });
     }
     emitTrackingState();
   }
@@ -190,12 +256,21 @@ function createBrowserSimulator() {
       return buildStatus();
     },
 
+    async getConfig() {
+      return { ...trackingConfig, isTracking };
+    },
+
     async startTracking() {
+      if (trackingConfig.trackingMode === TRACKING_MODES.HARDWARE
+        && capabilities.hasHardwareStepCounter
+        && permissions.activityRecognition !== 'granted') {
+        return { ...buildStatus(), started: false, needsPermission: 'activityRecognition' };
+      }
       isTracking = true;
       trackingConfig.isTracking = true;
       startWalkTicker();
       emitTrackingState();
-      return buildStatus();
+      return { ...buildStatus(), started: true };
     },
 
     async stopTracking() {
@@ -203,7 +278,7 @@ function createBrowserSimulator() {
       trackingConfig.isTracking = false;
       stopWalkTicker();
       emitTrackingState();
-      return buildStatus();
+      return { ...buildStatus(), stopped: true };
     },
 
     async updateNativeConfig(nextSettings = {}) {
@@ -214,7 +289,7 @@ function createBrowserSimulator() {
         else stopWalkTicker();
       }
       emitTrackingState();
-      return { ok: true, status: buildStatus() };
+      return { ok: true, config: { ...trackingConfig, isTracking }, status: buildStatus() };
     },
 
     async getNativeDayData(dateKey) {
@@ -280,27 +355,27 @@ function createBrowserSimulator() {
     },
 
     async getPermissionsStatus() {
-      return { ...permissions };
+      return normalizePermissionsStatus(permissions);
     },
 
     async requestActivityRecognition() {
       permissions.activityRecognition = 'granted';
-      return { status: permissions.activityRecognition };
+      return normalizePermissionsStatus({ ...permissions, status: permissions.activityRecognition });
     },
 
     async requestNotifications() {
       permissions.notifications = 'granted';
-      return { status: permissions.notifications };
+      return normalizePermissionsStatus({ ...permissions, status: permissions.notifications });
     },
 
     async openExactAlarmSettings() {
       permissions.canScheduleExactAlarms = true;
-      return { ok: true, canScheduleExactAlarms: true };
+      return { ok: true, exactAlarmsGranted: true, canScheduleExactAlarms: true };
     },
 
     async openBatteryOptimizationSettings() {
       permissions.ignoringBatteryOptimizations = true;
-      return { ok: true, ignoringBatteryOptimizations: true };
+      return { ok: true, batteryOptimizationIgnored: true, ignoringBatteryOptimizations: true };
     },
 
     async openAppSettings() {
@@ -327,7 +402,14 @@ function createBrowserSimulator() {
       return () => warningListeners.delete(cb);
     },
 
-    // --- Browser Dev Simulator Helpers ---
+    onAppStateChange(cb) {
+      if (typeof document === 'undefined') return () => {};
+      const handler = () => cb({ isActive: document.visibilityState === 'visible' });
+      document.addEventListener('visibilitychange', handler);
+      return () => document.removeEventListener('visibilitychange', handler);
+    },
+
+    // --- Browser Dev Simulator Helpers (ONLY available when !isCapacitorNative()) ---
     hydrateSimulatorEntries(entriesMap = {}) {
       for (const [dateKey, entry] of Object.entries(entriesMap || {})) {
         if (entry && typeof entry === 'object') {
@@ -376,7 +458,7 @@ function createBrowserSimulator() {
       if (name in permissions) {
         permissions[name] = value;
       }
-      return { ...permissions };
+      return normalizePermissionsStatus(permissions);
     },
 
     triggerSimulatorSensorWarning(message) {
@@ -389,12 +471,20 @@ function createBrowserSimulator() {
   };
 }
 
-function createCapacitorBridge() {
-  const plugin = getPlugin();
+function createCapacitorBridge(overrideCap = null) {
+  function requirePlugin() {
+    const plugin = getPedometerPlugin(overrideCap);
+    if (!plugin) {
+      throw new Error('Capacitor Pedometer plugin is not registered');
+    }
+    return plugin;
+  }
 
-  function addListener(eventName, cb) {
+  function addPluginListener(eventName, cb) {
     let handlePromise = null;
     try {
+      const plugin = getPedometerPlugin(overrideCap);
+      if (!plugin?.addListener) return () => {};
       handlePromise = plugin.addListener(eventName, cb);
     } catch {
       return () => {};
@@ -404,34 +494,135 @@ function createCapacitorBridge() {
     };
   }
 
+  function normalizeStepPayload(payload = {}) {
+    const steps = Number.isFinite(Number(payload.todaySteps))
+      ? Number(payload.todaySteps)
+      : Number(payload.steps) || 0;
+    const activeDurationMs = Number.isFinite(Number(payload.todayDurationMs))
+      ? Number(payload.todayDurationMs)
+      : Number(payload.activeDurationMs) || 0;
+    return {
+      ...payload,
+      dateKey: payload.dateKey || todayKey(),
+      steps,
+      todaySteps: steps,
+      activeDurationMs,
+      todayDurationMs: activeDurationMs,
+    };
+  }
+
+  function normalizeDatePayload(payload = {}) {
+    const nextDateKey = payload.todayDateKey || payload.newDateKey || payload.dateKey || todayKey();
+    return {
+      ...payload,
+      dateKey: nextDateKey,
+      newDateKey: nextDateKey,
+      todayDateKey: nextDateKey,
+    };
+  }
+
   return {
     isNativeAndroid: () => true,
-    getCapabilities: () => plugin.getCapabilities(),
-    getStatus: () => plugin.getStatus(),
-    startTracking: () => plugin.startTracking(),
-    stopTracking: () => plugin.stopTracking(),
-    updateNativeConfig: (trackingSettings) => plugin.updateConfig(trackingSettings),
-    getNativeDayData: (dateKey) => plugin.getDayData({ dateKey }),
-    getAllNativeHistory: () => plugin.getAllHistory(),
+    getCapabilities: () => requirePlugin().getCapabilities(),
+    getStatus: () => requirePlugin().getStatus(),
+    getConfig: () => requirePlugin().getConfig(),
+    startTracking: () => requirePlugin().startTracking(),
+    stopTracking: () => requirePlugin().stopTracking(),
+    updateNativeConfig: (trackingSettings) => {
+      // Strip isTracking so config sync never inadvertently starts/stops the native FGS
+      const { isTracking: _ignored, ...cfg } = trackingSettings || {};
+      return requirePlugin().updateConfig(cfg);
+    },
+    getNativeDayData: (dateKey) => requirePlugin().getDayData({ dateKey }),
+    getAllNativeHistory: () => requirePlugin().getAllHistory(),
     replaceNativeDayHourly: (dateKey, hourlySteps, hourlyDurationMs) =>
-      plugin.replaceDayHourly({ dateKey, hourlySteps, hourlyDurationMs }),
-    importAdditiveNativeHistory: (days) => plugin.importAdditiveHistory({ days }),
-    shareNativeScreenshot: (imageBase64, text) => plugin.shareScreenshot({ imageBase64, text }),
-    getPermissionsStatus: () => plugin.getPermissionsStatus(),
-    requestActivityRecognition: () => plugin.requestActivityRecognition(),
-    requestNotifications: () => plugin.requestNotifications(),
-    openExactAlarmSettings: () => plugin.openExactAlarmSettings(),
-    openBatteryOptimizationSettings: () => plugin.openBatteryOptimizationSettings(),
-    openAppSettings: () => plugin.openAppSettings(),
-    onStepUpdate: (cb) => addListener('stepUpdate', cb),
-    onDateChanged: (cb) => addListener('dateChanged', cb),
-    onTrackingStateChanged: (cb) => addListener('trackingStateChanged', cb),
-    onSensorHealthWarning: (cb) => addListener('sensorHealthWarning', cb),
+      requirePlugin().replaceDayHourly({ dateKey, hourlySteps, hourlyDurationMs }),
+    importAdditiveNativeHistory: (days) => requirePlugin().importAdditiveHistory({ days }),
+    shareNativeScreenshot: (imageBase64, text) => requirePlugin().shareScreenshot({ imageBase64, text }),
+
+    async getPermissionsStatus() {
+      const raw = await requirePlugin().getPermissionsStatus();
+      return normalizePermissionsStatus(raw);
+    },
+
+    async requestActivityRecognition() {
+      const raw = await requirePlugin().requestActivityRecognition();
+      return normalizePermissionsStatus(raw);
+    },
+
+    async requestNotifications() {
+      const raw = await requirePlugin().requestNotifications();
+      return normalizePermissionsStatus(raw);
+    },
+
+    openExactAlarmSettings: () => requirePlugin().openExactAlarmSettings(),
+    openBatteryOptimizationSettings: () => requirePlugin().openBatteryOptimizationSettings(),
+    openAppSettings: () => requirePlugin().openAppSettings(),
+
+    onStepUpdate: (cb) => addPluginListener('stepUpdate', (p) => cb(normalizeStepPayload(p))),
+    onDateChanged: (cb) => addPluginListener('dateChanged', (p) => cb(normalizeDatePayload(p))),
+    onTrackingStateChanged: (cb) => addPluginListener('trackingStateChanged', (p) => cb({
+      ...p,
+      trackingMode: p?.trackingMode || p?.mode,
+    })),
+    onSensorHealthWarning: (cb) => addPluginListener('sensorHealthWarning', (p) => cb({
+      message: p?.message || null,
+    })),
+
+    /**
+     * Subscribes to Capacitor `@capacitor/app` `appStateChange` + `resume` lifecycle events
+     * (with `visibilitychange` fallback) so the UI refreshes permissions, native status,
+     * and today's hourly buckets when returning from background or Android System Settings.
+     */
+    onAppStateChange(cb) {
+      const unsubs = [];
+      let lastActiveEventTs = 0;
+
+      const emit = (isActive) => {
+        if (isActive) {
+          const now = Date.now();
+          if (now - lastActiveEventTs < 250) return;
+          lastActiveEventTs = now;
+        }
+        cb({ isActive: Boolean(isActive) });
+      };
+
+      const appPlugin = getAppPlugin(overrideCap);
+      if (appPlugin?.addListener) {
+        try {
+          const stateHandle = appPlugin.addListener('appStateChange', (state) => {
+            emit(Boolean(state?.isActive));
+          });
+          unsubs.push(() => Promise.resolve(stateHandle).then((h) => h?.remove?.()).catch(() => {}));
+        } catch {
+          // Ignore if event unsupported
+        }
+        try {
+          const resumeHandle = appPlugin.addListener('resume', () => {
+            emit(true);
+          });
+          unsubs.push(() => Promise.resolve(resumeHandle).then((h) => h?.remove?.()).catch(() => {}));
+        } catch {
+          // Ignore if event unsupported
+        }
+      } else if (typeof document !== 'undefined') {
+        const visHandler = () => emit(document.visibilityState === 'visible');
+        document.addEventListener('visibilitychange', visHandler);
+        unsubs.push(() => document.removeEventListener('visibilitychange', visHandler));
+      }
+
+      return () => {
+        for (const fn of unsubs) fn();
+      };
+    },
   };
 }
 
-export function createNativeBridge() {
-  return isNativeAndroid() ? createCapacitorBridge() : createBrowserSimulator();
+export function createNativeBridge(options = {}) {
+  const overrideCap = options.capacitor || null;
+  return isNativeRuntime(overrideCap)
+    ? createCapacitorBridge(overrideCap)
+    : createBrowserSimulator();
 }
 
 export const nativeBridge = createNativeBridge();

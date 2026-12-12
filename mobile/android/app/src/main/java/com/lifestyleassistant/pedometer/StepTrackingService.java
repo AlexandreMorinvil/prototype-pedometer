@@ -178,6 +178,10 @@ public class StepTrackingService extends Service {
                 }
             } else if (!prefs.getSensorWarning().isEmpty()) {
                 prefs.setSensorWarning("");
+                ServiceEventListener listener = eventListener;
+                if (listener != null) {
+                    listener.onSensorHealthWarning("");
+                }
             }
         }
     };

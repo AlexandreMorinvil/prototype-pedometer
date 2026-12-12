@@ -32,7 +32,12 @@ import {
   todayKey,
   weekRangeForDate,
 } from '../shared/pedometer-calendar.js';
-import { createSyncStore } from './sync.js';
+import {
+  applyRemoteEntryChangesToNative,
+  createLiveStepSyncThrottler,
+  createSyncStore,
+  reconcileNativeHistory,
+} from './sync.js';
 import { nativeBridge } from './native-bridge.js';
 import { getMetricMeta, renderBarChart, renderDayCumulativeChart } from './charts.js';
 import { shareSummarySnapshot } from './share.js';
@@ -66,6 +71,11 @@ const state = {
     apiLevel: 35,
   },
   permissions: {
+    activityRecognitionGranted: true,
+    notificationsGranted: true,
+    exactAlarmsGranted: true,
+    batteryOptimizationIgnored: true,
+    apiLevel: 35,
     activityRecognition: 'granted',
     notifications: 'granted',
     canScheduleExactAlarms: true,
@@ -73,6 +83,7 @@ const state = {
   },
   nativeStatus: {
     isTracking: false,
+    serviceRunning: false,
     trackingMode: TRACKING_MODES.HARDWARE,
     activeSensorName: 'TYPE_STEP_COUNTER (Sim)',
     todayDateKey: todayKey(),
@@ -84,10 +95,21 @@ const state = {
   simDrawerOpen: true,
   sensorWarningDismissed: false,
   editModal: null,
+  pendingExactAlarmField: null,
 };
 
-let liveCommitTimer = null;
-let pendingLiveCommit = null;
+const liveStepThrottler = createLiveStepSyncThrottler({
+  stepThreshold: 20,
+  intervalMs: 30_000,
+  async onCommit(dateKey, entry) {
+    await syncStore.commitEntry(dateKey, entry);
+    if (!liveStepThrottler.hasPending() && state.liveTodayOverride?.dateKey === dateKey) {
+      state.liveTodayOverride = null;
+    }
+  },
+});
+
+let nativeReconcilePromise = null;
 let chartResizeObserver = null;
 
 // --- Utilities ---
@@ -324,28 +346,53 @@ function computeViewData(settings, period) {
   return { summary, metricMeta, dayPoints, bars };
 }
 
-// --- Live Step Persistence ---
+// --- Live Step Persistence & Native Reconciliation ---
 
 function flushLiveStepsNow() {
-  clearTimeout(liveCommitTimer);
-  liveCommitTimer = null;
-  if (!pendingLiveCommit) return Promise.resolve();
-  const { dateKey, entry } = pendingLiveCommit;
-  pendingLiveCommit = null;
-  return syncStore.commitEntry(dateKey, entry).then((res) => {
-    if (!pendingLiveCommit && state.liveTodayOverride?.dateKey === dateKey) {
-      state.liveTodayOverride = null;
-    }
-    return res;
-  });
+  return liveStepThrottler.flush();
 }
 
 function scheduleLiveStepCommit(dateKey, entry) {
-  pendingLiveCommit = { dateKey, entry };
-  clearTimeout(liveCommitTimer);
-  liveCommitTimer = setTimeout(() => {
-    flushLiveStepsNow().catch(() => {});
-  }, 600);
+  liveStepThrottler.record(dateKey, entry).catch(() => {});
+}
+
+async function reconcileNativeWithStore() {
+  if (!nativeBridge.isNativeAndroid()) return;
+  if (nativeReconcilePromise) return nativeReconcilePromise;
+
+  nativeReconcilePromise = (async () => {
+    try {
+      const today = getToday();
+      const historyRes = await nativeBridge.getAllNativeHistory();
+      const nativeDays = historyRes?.days || [];
+      const plan = reconcileNativeHistory({
+        nativeDays,
+        docEntries: syncStore.doc.entries || {},
+        todayDateKey: today,
+      });
+
+      if (plan.toImportIntoNative.length > 0) {
+        await nativeBridge.importAdditiveNativeHistory(plan.toImportIntoNative);
+      }
+
+      for (const item of plan.toReplaceInNative) {
+        await nativeBridge.replaceNativeDayHourly(item.dateKey, item.hourlySteps, item.hourlyDurationMs);
+      }
+
+      if (Object.keys(plan.toCommitToStore).length > 0) {
+        await syncStore.commitEntries(plan.toCommitToStore);
+      }
+
+      const todayEntry = getDayEntry(today);
+      liveStepThrottler.seed(today, todayEntry.steps);
+    } catch {
+      // Non-fatal: keep UI responsive even if a native bridge call transiently fails
+    } finally {
+      nativeReconcilePromise = null;
+    }
+  })();
+
+  return nativeReconcilePromise;
 }
 
 // --- Start / Stop Tracking Flow ---
@@ -364,13 +411,14 @@ async function handleTrackingToggle() {
     return;
   }
 
-  // Verify ACTIVITY_RECOGNITION when in hardware mode
+  // Verify ACTIVITY_RECOGNITION when in hardware mode (SPEC §2.2)
   if (tracking.trackingMode === TRACKING_MODES.HARDWARE) {
     state.permissions = await nativeBridge.getPermissionsStatus();
-    if (state.permissions.activityRecognition !== 'granted') {
+    if (!state.permissions.activityRecognitionGranted) {
       const req = await nativeBridge.requestActivityRecognition();
       state.permissions = await nativeBridge.getPermissionsStatus();
-      if (req?.status !== 'granted' && state.permissions.activityRecognition !== 'granted') {
+      const grantedNow = Boolean(req?.activityRecognitionGranted || state.permissions.activityRecognitionGranted);
+      if (!grantedNow) {
         openPermissionRequiredModal();
         return;
       }
@@ -378,7 +426,28 @@ async function handleTrackingToggle() {
   }
 
   await nativeBridge.updateNativeConfig({ ...tracking, isTracking: true });
-  await nativeBridge.startTracking();
+  const startRes = await nativeBridge.startTracking();
+  if (startRes?.started === false && startRes?.needsPermission === 'activityRecognition') {
+    const req = await nativeBridge.requestActivityRecognition();
+    state.permissions = await nativeBridge.getPermissionsStatus();
+    if (!req?.activityRecognitionGranted && !state.permissions.activityRecognitionGranted) {
+      openPermissionRequiredModal();
+      return;
+    }
+    const retryRes = await nativeBridge.startTracking();
+    if (retryRes?.started === false) {
+      toast(retryRes.error || 'Unable to start step tracking', 'error');
+      state.nativeStatus = await nativeBridge.getStatus();
+      render();
+      return;
+    }
+  } else if (startRes?.started === false) {
+    toast(startRes.error || 'Unable to start step tracking', 'error');
+    state.nativeStatus = await nativeBridge.getStatus();
+    render();
+    return;
+  }
+
   await syncStore.commitSettings({ pedometerTracking: { isTracking: true } });
   state.nativeStatus = await nativeBridge.getStatus();
   render();
@@ -920,8 +989,7 @@ function renderEditStepsModal() {
     });
 
     if (dateKey === getToday()) {
-      clearTimeout(liveCommitTimer);
-      pendingLiveCommit = null;
+      liveStepThrottler.cancel(dateKey, outcome.deleted ? 0 : outcome.entry.steps);
       state.liveTodayOverride = outcome.deleted ? null : { dateKey, entry: outcome.entry };
     }
 
@@ -1024,7 +1092,7 @@ function renderSettingsView() {
         <div class="setting-row">
           <div class="setting-info">
             <strong>Prefer Step Detector (OEM Workaround)</strong>
-            <p>Registers <code>TYPE_STEP_DETECTOR</code> ahead of <code>TYPE_STEP_COUNTER</code> if screen-off counting stalls on Realme, Huawei, Xiaomi, or Motorola.</p>
+            <p>Registers <code>TYPE_STEP_DETECTOR</code> ahead of <code>TYPE_STEP_COUNTER</code> if screen-off counting stalls on Realme, Huawei, Xiaomi, or Motorola.${caps.suggestStepDetectorOverride ? ' <strong>Recommended for this device.</strong>' : ''}</p>
           </div>
           <div class="setting-ctrl">
             <label class="toggle-label">
@@ -1293,7 +1361,7 @@ function renderSettingsView() {
             <p>Required for Hardware Step Counter mode (Android 10+).</p>
           </div>
           <div class="setting-ctrl">
-            ${permBadge(perms.activityRecognition === 'granted')}
+            ${permBadge(perms.activityRecognitionGranted)}
             <button type="button" class="btn btn-sm" id="perm-req-activity">Request</button>
           </div>
         </div>
@@ -1304,7 +1372,7 @@ function renderSettingsView() {
             <p>Displays ongoing silent step count in the notification shade (Android 13+).</p>
           </div>
           <div class="setting-ctrl">
-            ${permBadge(perms.notifications === 'granted')}
+            ${permBadge(perms.notificationsGranted)}
             <button type="button" class="btn btn-sm" id="perm-req-notif">Request</button>
           </div>
         </div>
@@ -1315,7 +1383,7 @@ function renderSettingsView() {
             <p>Used for Auto-Start / Auto-Stop schedules and sensor sleep wakeups.</p>
           </div>
           <div class="setting-ctrl">
-            ${permBadge(perms.canScheduleExactAlarms, 'Allowed', 'Restricted')}
+            ${permBadge(perms.exactAlarmsGranted, 'Allowed', 'Restricted')}
             <button type="button" class="btn btn-sm" id="perm-open-alarms">Settings</button>
           </div>
         </div>
@@ -1326,7 +1394,7 @@ function renderSettingsView() {
             <p>Prevents aggressive OEM task killers from terminating background step counting.</p>
           </div>
           <div class="setting-ctrl">
-            ${permBadge(perms.ignoringBatteryOptimizations, 'Exempt', 'Optimized')}
+            ${permBadge(perms.batteryOptimizationIgnored, 'Exempt', 'Optimized')}
             <button type="button" class="btn btn-sm" id="perm-open-battery">Exempt</button>
           </div>
         </div>
@@ -1415,19 +1483,23 @@ function bindSettingsEvents(settings) {
     commitTrackingPatch({ sleepMaxIntervalSec: Number(ev.target.value) });
   });
 
-  // Auto-Start / Auto-Stop with exact-alarm check
+  // Auto-Start / Auto-Stop with exact-alarm check (SPEC §7.4)
   const handleAutoToggle = async (field, checked) => {
     if (checked) {
       state.permissions = await nativeBridge.getPermissionsStatus();
-      if (!state.permissions.canScheduleExactAlarms) {
+      if (!state.permissions.exactAlarmsGranted) {
+        state.pendingExactAlarmField = field;
         toast('Exact alarm permission required — opening settings', 'warn');
         await nativeBridge.openExactAlarmSettings();
         state.permissions = await nativeBridge.getPermissionsStatus();
-        if (!state.permissions.canScheduleExactAlarms) {
+        if (!state.permissions.exactAlarmsGranted) {
           render();
           return;
         }
+        state.pendingExactAlarmField = null;
       }
+    } else if (state.pendingExactAlarmField === field) {
+      state.pendingExactAlarmField = null;
     }
     await commitTrackingPatch({ [field]: checked });
   };
@@ -1821,7 +1893,13 @@ function bindTopbar() {
       location.hash = '#/settings';
       return;
     }
+    await flushLiveStepsNow();
     const ok = await syncStore.syncNow();
+    if (nativeBridge.isNativeAndroid()) {
+      await reconcileNativeWithStore();
+      state.nativeStatus = await nativeBridge.getStatus();
+      render();
+    }
     toast(ok ? 'Synced with server' : 'Offline — changes queued locally', ok ? 'info' : 'warn');
   });
 
@@ -1882,15 +1960,36 @@ async function bootstrap() {
     }
   });
 
-  syncStore.onRemoteChange((doc) => {
-    // Reconcile remote updates from SSE / another tab
+  syncStore.onRemoteChange(async (doc, details) => {
+    // Reconcile remote updates from SSE / another device
     const today = getToday();
-    if (state.liveTodayOverride && doc.entries[today]) {
-      state.liveTodayOverride = null;
-    }
-    if (!nativeBridge.isNativeAndroid()) {
+    const remoteEntries = details?.remoteEntryChanges || [];
+    const remoteSettings = details?.remoteSettingChanges || [];
+
+    if (nativeBridge.isNativeAndroid()) {
+      if (remoteEntries.length > 0) {
+        const touchedToday = remoteEntries.some((e) => e.dateKey === today);
+        if (touchedToday) {
+          const nextToday = doc.entries[today] ? normalizeDayEntry(doc.entries[today]) : normalizeDayEntry({});
+          liveStepThrottler.cancel(today, nextToday.steps);
+          state.liveTodayOverride = null;
+        }
+        await applyRemoteEntryChangesToNative(nativeBridge, remoteEntries);
+      }
+      if (remoteSettings.some((s) => s.section === 'pedometerTracking')) {
+        const nextTracking = getNormalizedSettings().pedometerTracking;
+        await nativeBridge.updateNativeConfig(nextTracking);
+      }
+      if (remoteEntries.length > 0 || remoteSettings.length > 0) {
+        state.nativeStatus = await nativeBridge.getStatus();
+      }
+    } else {
+      if (state.liveTodayOverride && doc.entries[today]) {
+        state.liveTodayOverride = null;
+      }
       nativeBridge.hydrateSimulatorEntries?.(doc.entries);
     }
+
     const remoteTheme = doc.settings?.pedometerDisplay?.theme;
     if (remoteTheme === 'dark' || remoteTheme === 'light') {
       applyTheme(remoteTheme);
@@ -1905,8 +2004,11 @@ async function bootstrap() {
   // Initialize native bridge / browser simulator
   state.capabilities = await nativeBridge.getCapabilities();
   state.permissions = await nativeBridge.getPermissionsStatus();
+  state.nativeStatus = await nativeBridge.getStatus();
 
-  if (!nativeBridge.isNativeAndroid()) {
+  if (nativeBridge.isNativeAndroid()) {
+    await reconcileNativeWithStore();
+  } else {
     nativeBridge.hydrateSimulatorEntries?.(syncStore.doc.entries);
   }
 
@@ -1923,6 +2025,10 @@ async function bootstrap() {
 
   await nativeBridge.updateNativeConfig(normalized.pedometerTracking);
   state.nativeStatus = await nativeBridge.getStatus();
+
+  // Seed live step sync throttler baseline with current today's synced total
+  const initialToday = getToday();
+  liveStepThrottler.seed(initialToday, getDayEntry(initialToday).steps);
 
   // Subscribe to native / simulator events
   nativeBridge.onStepUpdate(async (payload) => {
@@ -1946,10 +2052,14 @@ async function bootstrap() {
   });
 
   nativeBridge.onDateChanged((payload) => {
-    const nextToday = payload?.todayDateKey || todayKey();
+    flushLiveStepsNow().catch(() => {});
+    const nextToday = payload?.todayDateKey || payload?.newDateKey || payload?.dateKey || todayKey();
     const prevToday = state.nativeStatus.todayDateKey;
     state.nativeStatus.todayDateKey = nextToday;
+    state.nativeStatus.todaySteps = 0;
+    state.nativeStatus.todayDurationMs = 0;
     state.liveTodayOverride = null;
+    liveStepThrottler.seed(nextToday, 0);
     if (state.anchorDateKey === prevToday) {
       state.anchorDateKey = nextToday;
     }
@@ -1959,16 +2069,67 @@ async function bootstrap() {
 
   nativeBridge.onTrackingStateChanged((status) => {
     state.nativeStatus = { ...state.nativeStatus, ...status };
+    if (status?.isTracking === false) {
+      flushLiveStepsNow().catch(() => {});
+    }
     render();
   });
 
   nativeBridge.onSensorHealthWarning((payload) => {
-    state.nativeStatus.sensorWarning = payload?.message || null;
-    state.sensorWarningDismissed = false;
+    const msg = payload?.message || null;
+    state.nativeStatus.sensorWarning = msg;
+    if (msg) {
+      state.sensorWarningDismissed = false;
+    }
+    render();
+  });
+
+  // App resume / pause lifecycle (Capacitor @capacitor/app + visibilitychange)
+  nativeBridge.onAppStateChange?.(async ({ isActive }) => {
+    if (!isActive) {
+      await flushLiveStepsNow();
+      return;
+    }
+
+    const prevToday = state.nativeStatus.todayDateKey;
+    state.permissions = await nativeBridge.getPermissionsStatus();
+    state.nativeStatus = await nativeBridge.getStatus();
+
+    // Complete deferred Auto-Start / Auto-Stop toggle after returning from Exact Alarm Settings
+    if (state.pendingExactAlarmField && state.permissions.exactAlarmsGranted) {
+      const pendingField = state.pendingExactAlarmField;
+      state.pendingExactAlarmField = null;
+      await syncStore.commitSettings({ pedometerTracking: { [pendingField]: true } });
+      await nativeBridge.updateNativeConfig(getNormalizedSettings().pedometerTracking);
+      toast('Exact alarm permission granted — schedule enabled');
+    }
+
+    const nextToday = state.nativeStatus.todayDateKey || todayKey();
+    if (prevToday && nextToday !== prevToday) {
+      state.liveTodayOverride = null;
+      if (state.anchorDateKey === prevToday) {
+        state.anchorDateKey = nextToday;
+      }
+    }
+
+    if (nativeBridge.isNativeAndroid()) {
+      await syncStore.syncNow();
+      await reconcileNativeWithStore();
+      const freshToday = await nativeBridge.getNativeDayData(nextToday);
+      if (freshToday) {
+        const norm = normalizeDayEntry(freshToday);
+        state.nativeStatus.todaySteps = norm.steps;
+        state.nativeStatus.todayDurationMs = norm.activeDurationMs;
+      }
+    }
+
     render();
   });
 
   window.addEventListener('beforeunload', () => {
+    flushLiveStepsNow();
+  });
+  window.addEventListener('pagehide', () => {
     flushLiveStepsNow();
   });
 
