@@ -138,7 +138,12 @@ function toast(message, kind = 'info', durationMs = 3000) {
 
 function getNormalizedSettings() {
   const locale = typeof navigator !== 'undefined' ? navigator.language : 'en-US';
-  return normalizeSettings(syncStore.doc.settings, locale);
+  const normalized = normalizeSettings(syncStore.doc.settings, locale);
+  const avail = state.capabilities?.availableModes;
+  if (Array.isArray(avail) && avail.length > 0 && !avail.includes(normalized.pedometerTracking.trackingMode)) {
+    normalized.pedometerTracking.trackingMode = state.capabilities.recommendedMode || avail[0];
+  }
+  return normalized;
 }
 
 function getAllEntriesMap() {
@@ -412,7 +417,8 @@ async function handleTrackingToggle() {
   }
 
   // Verify ACTIVITY_RECOGNITION when in hardware mode (SPEC §2.2)
-  if (tracking.trackingMode === TRACKING_MODES.HARDWARE) {
+  if (tracking.trackingMode === TRACKING_MODES.HARDWARE
+    && state.capabilities.availableModes.includes(TRACKING_MODES.HARDWARE)) {
     state.permissions = await nativeBridge.getPermissionsStatus();
     if (!state.permissions.activityRecognitionGranted) {
       const req = await nativeBridge.requestActivityRecognition();
