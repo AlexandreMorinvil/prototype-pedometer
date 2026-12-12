@@ -1,7 +1,7 @@
 # Pedometer Prototype → Lifestyle Assistant (`habits-tracker`) Integration Notes
 
-> **Source prototype:** `c:\Projects\Prototypes\Pedometer App\pedometer\`  
-> **Target codebase:** `C:\Projects\Lifestyle Tracker\habits-tracker\`  
+> **Source prototype:** `pedometer/` (this repository)  
+> **Target codebase:** `habits-tracker/` (Lifestyle Assistant)  
 > **Verified on:** Node.js `v22.24.0` (39/39 unit tests), Android Gradle JVM JUnit (28/28 unit tests), and Android Emulator `emulator-5554` (AVD `Tablet`, API 36, `x86_64`).
 
 ---

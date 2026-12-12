@@ -1,9 +1,46 @@
+# Runtime data & SQLite databases
 data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Dependencies
 node_modules/
 mobile/node_modules/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Android build artifacts & local config
 mobile/android/.gradle/
 mobile/android/build/
 mobile/android/app/build/
 mobile/android/local.properties
+mobile/android/captures/
+*.apk
+*.aab
+*.hprof
+
+# Android signing credentials
 mobile/android/keystore.properties
+!mobile/android/keystore.properties.example
 *.jks
+*.keystore
+*.p12
+*.pem
+*.key
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml

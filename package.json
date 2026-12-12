@@ -2,6 +2,7 @@
   "name": "pedometer-prototype",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "description": "Clean-room pedometer prototype with multi-device offline sync, SQLite storage, and Capacitor Android support.",
   "type": "module",
   "scripts": {
