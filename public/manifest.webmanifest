@@ -1,0 +1,17 @@
+{
+  "name": "Pedometer",
+  "short_name": "Pedometer",
+  "description": "Offline-first pedometer with multi-mode step detection, hourly history, and multi-device sync.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f6f4f7",
+  "theme_color": "#c82333",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

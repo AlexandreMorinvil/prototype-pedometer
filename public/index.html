@@ -1,14 +1,83 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#c82333">
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <title>Pedometer Prototype</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <link rel="stylesheet" href="app.css">
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem('theme'); } catch (e) {}
+      var theme = saved === 'dark' || saved === 'light'
+        ? saved
+        : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      document.documentElement.dataset.theme = theme;
+    })();
+  </script>
 </head>
 <body>
-  <main>
-    <h1>Pedometer Prototype</h1>
-    <p>Phase 1 backend active. Web UI will be added in Phase 2.</p>
-  </main>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a href="#/day" class="brand" aria-label="Pedometer home">
+        <span class="brand-badge" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24">
+            <circle cx="15.5" cy="4.5" r="2" fill="currentColor" stroke="none"/>
+            <path d="M6.5 11.5 9 9l4.5.5 2.5 2.5 3.5-1"/>
+            <path d="M13.5 9.5 10.5 14.5 15 16l-.5 5"/>
+            <path d="M10.5 14.5 7.5 18 4 17"/>
+          </svg>
+        </span>
+        <span class="brand-text">Pedometer</span>
+      </a>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="sync-pill" class="sync-pill sync-idle" type="button" title="Sync status — click to sync now" aria-live="polite">
+        <span class="sync-dot"></span>
+        <span class="sync-label">Offline</span>
+      </button>
+      <button id="theme-toggle" class="btn icon" type="button" title="Toggle dark mode" aria-label="Toggle dark mode">
+        <svg class="ico" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9"/>
+          <path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" stroke="none"/>
+        </svg>
+      </button>
+      <div class="overflow-wrap">
+        <button id="overflow-btn" class="btn icon" type="button" title="More options" aria-label="More options" aria-haspopup="menu" aria-expanded="false">
+          <svg class="ico" viewBox="0 0 24 24">
+            <circle cx="12" cy="5" r="1.5" fill="currentColor" stroke="none"/>
+            <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/>
+            <circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
+        <div id="overflow-menu" class="overflow-menu" role="menu" hidden>
+          <button type="button" class="overflow-item" role="menuitem" data-action="edit-steps">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            <span>Edit Steps</span>
+          </button>
+          <button type="button" class="overflow-item" role="menuitem" data-action="share">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+            <span>Share</span>
+          </button>
+          <div class="overflow-divider"></div>
+          <button type="button" class="overflow-item" role="menuitem" data-action="settings">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>Settings</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="view"><p class="muted center">Loading Pedometer…</p></main>
+  <div id="modal-root"></div>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script type="module" src="js/app.js"></script>
 </body>
 </html>
