@@ -1,0 +1,21 @@
+{
+  "name": "pedometer-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Capacitor 7 Android wrapper for the offline-first Pedometer prototype.",
+  "scripts": {
+    "cap:add:android": "cap add android",
+    "cap:sync": "cap sync android",
+    "cap:open": "cap open android",
+    "deploy:android": "powershell -NoProfile -ExecutionPolicy Bypass -File ./deploy-android.ps1",
+    "deploy:android:release": "powershell -NoProfile -ExecutionPolicy Bypass -File ./deploy-android.ps1 -Release"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/app": "^7.0.0",
+    "@capacitor/core": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0"
+  }
+}

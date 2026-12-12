@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Pedometer</string>
+    <string name="title_activity_main">Pedometer</string>
+    <string name="package_name">com.lifestyleassistant.pedometer</string>
+    <string name="custom_url_scheme">com.lifestyleassistant.pedometer</string>
+    <string name="step_counter_tag">Step Counter</string>
+</resources>
