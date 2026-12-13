@@ -1,9 +1,11 @@
+import crypto from 'node:crypto';
 import {
   exportEntriesToCsv,
   mergeRestoredCsv,
   parseCsvWalkData,
 } from '../../public/shared/pedometer-calendar.js';
-import { DATE_KEY_RE } from './storage/repository.js';
+import { buildWalkGpxXml } from '../../public/shared/pedometer-geo.js';
+import { DATE_KEY_RE, WALK_ID_RE } from './storage/repository.js';
 import { backupOncePerDay } from './storage/backup.js';
 import { processSync } from './sync.js';
 import {
@@ -28,6 +30,31 @@ function serializeEntry(entry) {
     rev: entry.rev,
     updatedAt: entry.updatedAt,
     deletedAt: entry.deletedAt,
+  };
+}
+
+function serializeMinuteRecord(record) {
+  if (!record) return null;
+  return {
+    dateKey: record.dateKey,
+    buckets: record.buckets,
+    rev: record.rev,
+    updatedAt: record.updatedAt,
+    deletedAt: record.deletedAt,
+  };
+}
+
+function serializeWalkSession(session) {
+  if (!session) return null;
+  return {
+    id: session.id,
+    dateKey: session.dateKey,
+    startedAt: session.startedAt,
+    endedAt: session.endedAt,
+    meta: session.meta,
+    rev: session.rev,
+    updatedAt: session.updatedAt,
+    deletedAt: session.deletedAt,
   };
 }
 
@@ -87,6 +114,7 @@ export function createApiRouter({ repo, events, config }) {
         appliedMutationIds: result.appliedMutationIds,
         rejectedMutations: result.rejectedMutations,
         changes: result.changes,
+        changedMinuteDates: result.changedMinuteDates,
       });
     }
 
@@ -241,6 +269,161 @@ export function createApiRouter({ repo, events, config }) {
         addedDates: mergeOutcome.addedDates,
         skippedDates: mergeOutcome.skippedDates,
       });
+    }
+
+    // --- Sparse 1-Minute Precision Steps ---
+    const precisionMatch = pathname.match(/^\/api\/v1\/precision\/(\d{4}-\d{2}-\d{2})$/);
+    if (precisionMatch) {
+      const dateKey = precisionMatch[1];
+      if (method === 'GET') {
+        const record = repo.getMinuteBuckets(dateKey);
+        if (!record || record.deletedAt) {
+          return sendJson(res, 200, {
+            dateKey,
+            buckets: [],
+            rev: 0,
+            updatedAt: null,
+            deletedAt: null,
+            serverRev: repo.getCurrentRev(),
+          });
+        }
+        return sendJson(res, 200, {
+          ...serializeMinuteRecord(record),
+          serverRev: repo.getCurrentRev(),
+        });
+      }
+      if (method === 'PUT') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const buckets = Array.isArray(body) ? body : body.buckets;
+        if (!Array.isArray(buckets)) {
+          return sendJson(res, 400, { error: 'Minute buckets array is required' });
+        }
+        const merge = Boolean(body?.merge) || url.searchParams.get('merge') === 'true';
+        const result = repo.upsertMinuteBuckets(dateKey, buckets, body?.clientUpdatedAt, { merge });
+        if (result.changed) afterWrite(result.record.rev, req);
+        return sendJson(res, 200, {
+          ok: true,
+          changed: result.changed,
+          serverRev: repo.getCurrentRev(),
+          record: serializeMinuteRecord(result.record),
+        });
+      }
+      return sendJson(res, 405, { error: 'Method not allowed' });
+    }
+
+    // --- Walk Sessions Collection ---
+    if (pathname === '/api/v1/walks') {
+      if (method === 'GET') {
+        const sinceParam = url.searchParams.get('sinceRev');
+        const sinceRev = sinceParam != null && sinceParam !== '' ? Number(sinceParam) : null;
+        if (sinceRev != null && (!Number.isFinite(sinceRev) || sinceRev < 0)) {
+          return sendJson(res, 400, { error: 'Invalid sinceRev parameter' });
+        }
+        const from = url.searchParams.get('from');
+        const to = url.searchParams.get('to');
+        const includeDeleted = url.searchParams.get('includeDeleted') === 'true' || sinceRev != null;
+        const walks = repo.listWalkSessions({ sinceRev, from, to, includeDeleted }).map(serializeWalkSession);
+        return sendJson(res, 200, { serverRev: repo.getCurrentRev(), walks });
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const walkId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : crypto.randomUUID();
+        if (!WALK_ID_RE.test(walkId)) {
+          return sendJson(res, 400, { error: `Invalid walk session id: ${walkId}` });
+        }
+        const existed = Boolean(repo.getWalkSession(walkId));
+        let result;
+        try {
+          result = repo.upsertWalkSession(
+            walkId,
+            {
+              dateKey: body.dateKey,
+              startedAt: body.startedAt,
+              endedAt: body.endedAt ?? null,
+              meta: body.meta || {},
+            },
+            body.clientUpdatedAt,
+            {
+              trackPoints: body.trackPoints ?? null,
+              compactTrack: body.compactTrack ?? null,
+            },
+          );
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
+        }
+        if (result.changed) afterWrite(result.session.rev, req);
+        return sendJson(res, existed ? 200 : 201, {
+          ok: true,
+          changed: result.changed,
+          serverRev: repo.getCurrentRev(),
+          walk: serializeWalkSession(result.session),
+        });
+      }
+      return sendJson(res, 405, { error: 'Method not allowed' });
+    }
+
+    // --- Walk GPX 1.1 Download ---
+    const walkGpxMatch = pathname.match(/^\/api\/v1\/walks\/([a-zA-Z0-9_-]{1,128})\.gpx$/);
+    if (walkGpxMatch) {
+      if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' });
+      const walkId = walkGpxMatch[1];
+      const session = repo.getWalkSession(walkId);
+      if (!session || session.deletedAt) return sendJson(res, 404, { error: 'Walk session not found' });
+      const track = repo.getWalkTrack(walkId);
+      const gpxXml = buildWalkGpxXml(session, track ? track.points : []);
+      return sendText(res, 200, gpxXml, 'application/gpx+xml; charset=utf-8', {
+        'Content-Disposition': `attachment; filename="walk-${session.dateKey}-${walkId}.gpx"`,
+      });
+    }
+
+    // --- Walk Lazy-Loaded Track ---
+    const walkTrackMatch = pathname.match(/^\/api\/v1\/walks\/([a-zA-Z0-9_-]{1,128})\/track$/);
+    if (walkTrackMatch) {
+      if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' });
+      const walkId = walkTrackMatch[1];
+      const track = repo.getWalkTrack(walkId);
+      if (!track) return sendJson(res, 404, { error: 'Walk track not found' });
+      return sendJson(res, 200, track);
+    }
+
+    // --- Single Walk Session ---
+    const walkMatch = pathname.match(/^\/api\/v1\/walks\/([a-zA-Z0-9_-]{1,128})$/);
+    if (walkMatch) {
+      const walkId = walkMatch[1];
+      if (method === 'GET') {
+        const session = repo.getWalkSession(walkId);
+        if (!session || session.deletedAt) return sendJson(res, 404, { error: 'Walk session not found' });
+        return sendJson(res, 200, serializeWalkSession(session));
+      }
+      if (method === 'PATCH') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const result = repo.patchWalkSessionMeta(
+          walkId,
+          { title: body.title, notes: body.notes },
+          body.clientUpdatedAt,
+        );
+        if (!result.session) return sendJson(res, 404, { error: 'Walk session not found' });
+        if (result.changed) afterWrite(result.session.rev, req);
+        return sendJson(res, 200, {
+          ok: true,
+          changed: result.changed,
+          serverRev: repo.getCurrentRev(),
+          walk: serializeWalkSession(result.session),
+        });
+      }
+      if (method === 'DELETE') {
+        const clientUpdatedAt = url.searchParams.get('clientUpdatedAt') || undefined;
+        const result = repo.deleteWalkSession(walkId, clientUpdatedAt);
+        if (!result.session) return sendJson(res, 404, { error: 'Walk session not found' });
+        if (result.changed) afterWrite(result.session.rev, req);
+        return sendJson(res, 200, {
+          ok: true,
+          changed: result.changed,
+          serverRev: repo.getCurrentRev(),
+          walk: serializeWalkSession(result.session),
+        });
+      }
+      return sendJson(res, 405, { error: 'Method not allowed' });
     }
 
     return sendJson(res, 404, { error: 'API endpoint not found' });

@@ -1,11 +1,27 @@
+import zlib from 'node:zlib';
 import {
   DATE_KEY_RE,
   MAX_BUCKET_STEPS,
   MAX_BUCKET_DURATION_MS,
   sanitizeHourlyArray,
 } from '../../../public/shared/pedometer-calendar.js';
+import {
+  mergeMinuteBuckets,
+  sanitizeMinuteBuckets,
+} from '../../../public/shared/pedometer-precision.js';
+import {
+  computeBoundingBox,
+  computeElevationGainMeters,
+  computeTrackDistanceMeters,
+  computeWalkSplits,
+  decodeCompactTrack,
+  encodeCompactTrack,
+  encodePolyline,
+  simplifyDouglasPeucker,
+} from '../../../public/shared/pedometer-geo.js';
 
 export { DATE_KEY_RE };
+export const WALK_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
 const CORE_PEDOMETER_ENTRY_FIELDS = [
   'steps',
@@ -63,6 +79,67 @@ function deserializeSettingsRow(row) {
   };
 }
 
+function deserializeMinuteBucketRow(row) {
+  if (!row) return null;
+  return {
+    dateKey: row.date_key,
+    buckets: parseJson(row.buckets_json, []),
+    rev: row.rev,
+    updatedAt: row.updated_at,
+    deletedAt: row.deleted_at ?? null,
+  };
+}
+
+function deserializeWalkSessionRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    dateKey: row.date_key,
+    startedAt: row.started_at,
+    endedAt: row.ended_at ?? null,
+    meta: parseJson(row.meta_json, {}),
+    rev: row.rev,
+    updatedAt: row.updated_at,
+    deletedAt: row.deleted_at ?? null,
+  };
+}
+
+function sanitizeWalkMeta(rawMeta, trackPoints = null) {
+  const src = isPlainObject(rawMeta) ? rawMeta : {};
+  const meta = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    meta[k] = v;
+  }
+
+  meta.title = typeof meta.title === 'string' ? meta.title.slice(0, 200) : '';
+  meta.notes = typeof meta.notes === 'string' ? meta.notes.slice(0, 4000) : '';
+
+  if (Array.isArray(trackPoints) && trackPoints.length > 0) {
+    if (meta.pointCount === undefined || meta.pointCount === null) {
+      meta.pointCount = trackPoints.length;
+    }
+    if (meta.gpsDistanceM === undefined || meta.gpsDistanceM === null) {
+      meta.gpsDistanceM = Math.round(computeTrackDistanceMeters(trackPoints) * 10) / 10;
+    }
+    if (meta.bbox === undefined) {
+      meta.bbox = computeBoundingBox(trackPoints);
+    }
+    if (typeof meta.polyline !== 'string' || !meta.polyline) {
+      const simplified = simplifyDouglasPeucker(trackPoints, 2.5);
+      meta.polyline = encodePolyline(simplified, 5);
+    }
+    if (!Array.isArray(meta.splits)) {
+      meta.splits = computeWalkSplits(trackPoints, 1000);
+    }
+    if (meta.elevationGainM === undefined || meta.elevationGainM === null) {
+      meta.elevationGainM = computeElevationGainMeters(trackPoints);
+    }
+  }
+
+  return meta;
+}
+
 export function createRepository(db) {
   let txDepth = 0;
 
@@ -103,6 +180,47 @@ export function createRepository(db) {
       'INSERT OR IGNORE INTO applied_mutations (mutation_id, client_id, applied_at) VALUES (?, ?, ?)',
     ),
     pruneMutations: db.prepare('DELETE FROM applied_mutations WHERE applied_at < ?'),
+    getMinuteBuckets: db.prepare('SELECT * FROM minute_buckets WHERE date_key = ?'),
+    upsertMinuteBuckets: db.prepare(`
+      INSERT INTO minute_buckets (date_key, buckets_json, rev, updated_at, deleted_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(date_key) DO UPDATE SET
+        buckets_json = excluded.buckets_json,
+        rev = excluded.rev,
+        updated_at = excluded.updated_at,
+        deleted_at = excluded.deleted_at
+    `),
+    listMinuteBucketsAll: db.prepare('SELECT * FROM minute_buckets ORDER BY date_key ASC'),
+    listMinuteBucketsActive: db.prepare('SELECT * FROM minute_buckets WHERE deleted_at IS NULL ORDER BY date_key ASC'),
+    listMinuteBucketsSince: db.prepare('SELECT * FROM minute_buckets WHERE rev > ? ORDER BY rev ASC, date_key ASC'),
+    listChangedMinuteDatesSince: db.prepare('SELECT date_key FROM minute_buckets WHERE rev > ? ORDER BY rev ASC, date_key ASC'),
+    getWalkSession: db.prepare('SELECT * FROM walk_sessions WHERE id = ?'),
+    upsertWalkSession: db.prepare(`
+      INSERT INTO walk_sessions (id, date_key, started_at, ended_at, meta_json, rev, updated_at, deleted_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        date_key = excluded.date_key,
+        started_at = excluded.started_at,
+        ended_at = excluded.ended_at,
+        meta_json = excluded.meta_json,
+        rev = excluded.rev,
+        updated_at = excluded.updated_at,
+        deleted_at = excluded.deleted_at
+    `),
+    listWalkSessionsAll: db.prepare('SELECT * FROM walk_sessions ORDER BY started_at DESC, id ASC'),
+    listWalkSessionsActive: db.prepare('SELECT * FROM walk_sessions WHERE deleted_at IS NULL ORDER BY started_at DESC, id ASC'),
+    listWalkSessionsSince: db.prepare('SELECT * FROM walk_sessions WHERE rev > ? ORDER BY rev ASC, id ASC'),
+    getWalkTrack: db.prepare('SELECT * FROM walk_tracks WHERE session_id = ?'),
+    upsertWalkTrack: db.prepare(`
+      INSERT INTO walk_tracks (session_id, encoding, track_blob, point_count, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET
+        encoding = excluded.encoding,
+        track_blob = excluded.track_blob,
+        point_count = excluded.point_count,
+        updated_at = excluded.updated_at
+    `),
+    deleteWalkTrack: db.prepare('DELETE FROM walk_tracks WHERE session_id = ?'),
   };
 
   function transaction(fn) {
@@ -518,6 +636,318 @@ export function createRepository(db) {
     stmts.pruneMutations.run(cutoff);
   }
 
+  // --- Sparse 1-Minute Precision Buckets ---
+
+  function getMinuteBuckets(dateKey) {
+    if (!DATE_KEY_RE.test(dateKey || '')) return null;
+    return deserializeMinuteBucketRow(stmts.getMinuteBuckets.get(dateKey));
+  }
+
+  function listMinuteBuckets({ sinceRev = null, from = null, to = null, includeDeleted = false } = {}) {
+    let rows;
+    if (sinceRev != null) {
+      rows = stmts.listMinuteBucketsSince.all(Number(sinceRev));
+    } else if (includeDeleted) {
+      rows = stmts.listMinuteBucketsAll.all();
+    } else {
+      rows = stmts.listMinuteBucketsActive.all();
+    }
+    let out = rows.map(deserializeMinuteBucketRow);
+    if (from) out = out.filter((r) => r.dateKey >= from);
+    if (to) out = out.filter((r) => r.dateKey <= to);
+    return out;
+  }
+
+  function listChangedMinuteDates(sinceRev = 0) {
+    const rows = stmts.listChangedMinuteDatesSince.all(Number(sinceRev));
+    return rows.map((r) => r.date_key);
+  }
+
+  /**
+   * Upserts sparse 1-minute passive step buckets for a single day.
+   * - Default (`merge: false`): LWW by `updated_at`.
+   * - Union-max (`merge: true`): preserves active minutes recorded on either device.
+   */
+  function upsertMinuteBuckets(
+    dateKey,
+    buckets,
+    clientUpdatedAt,
+    { force = false, rev = null, merge = false } = {},
+  ) {
+    if (!DATE_KEY_RE.test(dateKey || '')) throw new Error(`Invalid date key: ${dateKey}`);
+    if (!Array.isArray(buckets)) throw new Error('Minute buckets must be an array');
+
+    return transaction(() => {
+      const ts = normalizeTimestamp(clientUpdatedAt);
+      const cleanIncoming = sanitizeMinuteBuckets(buckets);
+      const existing = getMinuteBuckets(dateKey);
+
+      let nextBuckets;
+      if (merge && existing && !existing.deletedAt) {
+        nextBuckets = mergeMinuteBuckets(existing.buckets, cleanIncoming);
+      } else {
+        if (existing && !force && ts < existing.updatedAt) {
+          return { changed: false, record: existing };
+        }
+        nextBuckets = cleanIncoming;
+      }
+
+      const same = existing
+        && !existing.deletedAt
+        && JSON.stringify(existing.buckets) === JSON.stringify(nextBuckets);
+      if (same) {
+        return { changed: false, record: existing };
+      }
+
+      const nextRev = rev ?? bumpRev();
+      const updatedAt = existing && existing.updatedAt > ts ? existing.updatedAt : ts;
+      stmts.upsertMinuteBuckets.run(
+        dateKey,
+        JSON.stringify(nextBuckets),
+        nextRev,
+        updatedAt,
+        null,
+      );
+
+      return {
+        changed: true,
+        record: {
+          dateKey,
+          buckets: nextBuckets,
+          rev: nextRev,
+          updatedAt,
+          deletedAt: null,
+        },
+      };
+    });
+  }
+
+  // --- Explicit GPS Walk Sessions & Tracks ---
+
+  function getWalkSession(id) {
+    if (typeof id !== 'string' || !WALK_ID_RE.test(id)) return null;
+    return deserializeWalkSessionRow(stmts.getWalkSession.get(id));
+  }
+
+  function listWalkSessions({ sinceRev = null, from = null, to = null, includeDeleted = false } = {}) {
+    let rows;
+    if (sinceRev != null) {
+      rows = stmts.listWalkSessionsSince.all(Number(sinceRev));
+    } else if (includeDeleted) {
+      rows = stmts.listWalkSessionsAll.all();
+    } else {
+      rows = stmts.listWalkSessionsActive.all();
+    }
+    let out = rows.map(deserializeWalkSessionRow);
+    if (from) out = out.filter((r) => r.dateKey >= from);
+    if (to) out = out.filter((r) => r.dateKey <= to);
+    return out;
+  }
+
+  function upsertWalkSession(
+    id,
+    { dateKey, startedAt, endedAt = null, meta = {} } = {},
+    clientUpdatedAt,
+    { trackPoints = null, compactTrack = null, force = false, rev = null } = {},
+  ) {
+    if (typeof id !== 'string' || !WALK_ID_RE.test(id)) throw new Error(`Invalid walk session id: ${id}`);
+    if (!DATE_KEY_RE.test(dateKey || '')) throw new Error(`Invalid date key: ${dateKey}`);
+    if (typeof startedAt !== 'string' || Number.isNaN(Date.parse(startedAt))) {
+      throw new Error(`Invalid startedAt timestamp: ${startedAt}`);
+    }
+    if (endedAt !== null && endedAt !== undefined && (typeof endedAt !== 'string' || Number.isNaN(Date.parse(endedAt)))) {
+      throw new Error(`Invalid endedAt timestamp: ${endedAt}`);
+    }
+
+    return transaction(() => {
+      const ts = normalizeTimestamp(clientUpdatedAt);
+      const normStartedAt = normalizeTimestamp(startedAt);
+      const normEndedAt = endedAt ? normalizeTimestamp(endedAt) : null;
+      const existing = getWalkSession(id);
+
+      if (existing && !force && ts < existing.updatedAt) {
+        return { changed: false, session: existing };
+      }
+
+      let decodedPoints = null;
+      let compactTuples = null;
+      if (Array.isArray(trackPoints)) {
+        compactTuples = encodeCompactTrack(normStartedAt, trackPoints);
+        decodedPoints = decodeCompactTrack(normStartedAt, compactTuples);
+      } else if (Array.isArray(compactTrack)) {
+        decodedPoints = decodeCompactTrack(normStartedAt, compactTrack);
+        compactTuples = encodeCompactTrack(normStartedAt, decodedPoints);
+      }
+
+      const cleanMeta = sanitizeWalkMeta(meta, decodedPoints);
+      const nextRev = rev ?? bumpRev();
+      const updatedAt = existing && existing.updatedAt > ts ? existing.updatedAt : ts;
+
+      stmts.upsertWalkSession.run(
+        id,
+        dateKey,
+        normStartedAt,
+        normEndedAt,
+        JSON.stringify(cleanMeta),
+        nextRev,
+        updatedAt,
+        null,
+      );
+
+      if (compactTuples !== null) {
+        const jsonBuf = Buffer.from(JSON.stringify(compactTuples), 'utf8');
+        const gzBlob = zlib.gzipSync(jsonBuf);
+        stmts.upsertWalkTrack.run(
+          id,
+          'delta-v1-gzip',
+          gzBlob,
+          compactTuples.length,
+          updatedAt,
+        );
+      }
+
+      return {
+        changed: true,
+        session: {
+          id,
+          dateKey,
+          startedAt: normStartedAt,
+          endedAt: normEndedAt,
+          meta: cleanMeta,
+          rev: nextRev,
+          updatedAt,
+          deletedAt: null,
+        },
+      };
+    });
+  }
+
+  function patchWalkSessionMeta(id, { title, notes } = {}, clientUpdatedAt, { force = false, rev = null } = {}) {
+    if (typeof id !== 'string' || !WALK_ID_RE.test(id)) throw new Error(`Invalid walk session id: ${id}`);
+
+    return transaction(() => {
+      const existing = getWalkSession(id);
+      if (!existing || existing.deletedAt) {
+        return { changed: false, session: null };
+      }
+
+      const ts = normalizeTimestamp(clientUpdatedAt);
+      if (!force && ts < existing.updatedAt) {
+        return { changed: false, session: existing };
+      }
+
+      const nextMeta = { ...existing.meta };
+      let changed = false;
+      if (typeof title === 'string') {
+        const cleanTitle = title.slice(0, 200);
+        if (nextMeta.title !== cleanTitle) {
+          nextMeta.title = cleanTitle;
+          changed = true;
+        }
+      }
+      if (typeof notes === 'string') {
+        const cleanNotes = notes.slice(0, 4000);
+        if (nextMeta.notes !== cleanNotes) {
+          nextMeta.notes = cleanNotes;
+          changed = true;
+        }
+      }
+
+      if (!changed) {
+        return { changed: false, session: existing };
+      }
+
+      const nextRev = rev ?? bumpRev();
+      const updatedAt = existing.updatedAt > ts ? existing.updatedAt : ts;
+      stmts.upsertWalkSession.run(
+        existing.id,
+        existing.dateKey,
+        existing.startedAt,
+        existing.endedAt,
+        JSON.stringify(nextMeta),
+        nextRev,
+        updatedAt,
+        null,
+      );
+
+      return {
+        changed: true,
+        session: {
+          ...existing,
+          meta: nextMeta,
+          rev: nextRev,
+          updatedAt,
+        },
+      };
+    });
+  }
+
+  function deleteWalkSession(id, clientUpdatedAt, { force = false, rev = null } = {}) {
+    if (typeof id !== 'string' || !WALK_ID_RE.test(id)) throw new Error(`Invalid walk session id: ${id}`);
+
+    return transaction(() => {
+      const existing = getWalkSession(id);
+      if (!existing) {
+        return { changed: false, session: null };
+      }
+
+      const ts = normalizeTimestamp(clientUpdatedAt);
+      if (!force && ts < existing.updatedAt) {
+        return { changed: false, session: existing };
+      }
+      if (existing.deletedAt && !force) {
+        return { changed: false, session: existing };
+      }
+
+      const nextRev = rev ?? bumpRev();
+      const updatedAt = existing.updatedAt > ts ? existing.updatedAt : ts;
+      stmts.upsertWalkSession.run(
+        existing.id,
+        existing.dateKey,
+        existing.startedAt,
+        existing.endedAt,
+        JSON.stringify(existing.meta),
+        nextRev,
+        updatedAt,
+        ts,
+      );
+      stmts.deleteWalkTrack.run(id);
+
+      return {
+        changed: true,
+        session: {
+          ...existing,
+          rev: nextRev,
+          updatedAt,
+          deletedAt: ts,
+        },
+      };
+    });
+  }
+
+  function getWalkTrack(id) {
+    if (typeof id !== 'string' || !WALK_ID_RE.test(id)) return null;
+    const session = getWalkSession(id);
+    if (!session || session.deletedAt) return null;
+    const row = stmts.getWalkTrack.get(id);
+    if (!row) return null;
+
+    const rawBuf = Buffer.isBuffer(row.track_blob) ? row.track_blob : Buffer.from(row.track_blob);
+    const jsonStr = row.encoding === 'delta-v1-gzip'
+      ? zlib.gunzipSync(rawBuf).toString('utf8')
+      : rawBuf.toString('utf8');
+    const compactTuples = parseJson(jsonStr, []);
+    const points = decodeCompactTrack(session.startedAt, compactTuples);
+
+    return {
+      sessionId: id,
+      startedAt: session.startedAt,
+      encoding: row.encoding,
+      pointCount: row.point_count,
+      points,
+    };
+  }
+
   return {
     db,
     transaction,
@@ -536,5 +966,15 @@ export function createRepository(db) {
     hasMutation,
     recordMutation,
     pruneOldMutations,
+    getMinuteBuckets,
+    listMinuteBuckets,
+    listChangedMinuteDates,
+    upsertMinuteBuckets,
+    getWalkSession,
+    listWalkSessions,
+    upsertWalkSession,
+    patchWalkSessionMeta,
+    deleteWalkSession,
+    getWalkTrack,
   };
 }

@@ -1,8 +1,9 @@
-import { DATE_KEY_RE } from './storage/repository.js';
+import { DATE_KEY_RE, WALK_ID_RE } from './storage/repository.js';
 
 /**
  * Atomically applies a batch of client outbox mutations (idempotently via mutation.id)
- * and returns all entry & settings changes strictly newer than `lastSyncedRev`.
+ * and returns all entry, settings, and walk-session summary changes strictly newer
+ * than `lastSyncedRev`, plus `changedMinuteDates` so clients lazy-fetch precision days.
  */
 export function processSync(repo, payload = {}) {
   const clientId = typeof payload.clientId === 'string' && payload.clientId.trim()
@@ -43,6 +44,42 @@ export function processSync(repo, payload = {}) {
           result = repo.deleteEntry(m.dateKey, m.clientUpdatedAt);
         } else if (m.type === 'settings.patch') {
           result = repo.patchSettings(m.sections || {}, m.clientUpdatedAt);
+        } else if (m.type === 'minuteBuckets.put') {
+          if (!DATE_KEY_RE.test(m.dateKey || '')) {
+            throw new Error(`Invalid dateKey: ${m.dateKey}`);
+          }
+          result = repo.upsertMinuteBuckets(m.dateKey, m.buckets, m.clientUpdatedAt, {
+            merge: Boolean(m.merge),
+          });
+        } else if (m.type === 'walk.upsert') {
+          if (typeof m.id !== 'string' || !WALK_ID_RE.test(m.walkId || m.sessionId || m.walk?.id || m.id)) {
+            throw new Error('Invalid walk session id');
+          }
+          const walkId = m.walkId || m.sessionId || m.walk?.id || m.id;
+          result = repo.upsertWalkSession(
+            walkId,
+            {
+              dateKey: m.dateKey,
+              startedAt: m.startedAt,
+              endedAt: m.endedAt ?? null,
+              meta: m.meta || {},
+            },
+            m.clientUpdatedAt,
+            {
+              compactTrack: m.compactTrack ?? null,
+              trackPoints: m.trackPoints ?? null,
+            },
+          );
+        } else if (m.type === 'walk.patchMeta') {
+          const walkId = m.walkId || m.sessionId || m.id;
+          result = repo.patchWalkSessionMeta(
+            walkId,
+            { title: m.title, notes: m.notes },
+            m.clientUpdatedAt,
+          );
+        } else if (m.type === 'walk.delete') {
+          const walkId = m.walkId || m.sessionId || m.id;
+          result = repo.deleteWalkSession(walkId, m.clientUpdatedAt);
         } else {
           throw new Error(`Unknown mutation type: ${m.type}`);
         }
@@ -69,13 +106,25 @@ export function processSync(repo, payload = {}) {
       rev: s.rev,
       updatedAt: s.updatedAt,
     }));
+    const walkSessions = repo.listWalkSessions({ sinceRev: lastSyncedRev }).map((w) => ({
+      id: w.id,
+      dateKey: w.dateKey,
+      startedAt: w.startedAt,
+      endedAt: w.endedAt,
+      meta: w.meta,
+      rev: w.rev,
+      updatedAt: w.updatedAt,
+      deletedAt: w.deletedAt,
+    }));
+    const changedMinuteDates = repo.listChangedMinuteDates(lastSyncedRev);
 
     return {
       serverRev,
       anyChange,
       appliedMutationIds,
       rejectedMutations,
-      changes: { entries, settings },
+      changes: { entries, settings, walkSessions },
+      changedMinuteDates,
     };
   });
 }
