@@ -5,6 +5,7 @@ import { createApp } from '../src/server/index.js';
 import { createMemoryDb, openLocalDb } from '../public/js/db.js';
 import {
   applyRemoteEntryChangesToNative,
+  applyRemoteWalkChangesToNative,
   createLiveStepSyncThrottler,
   createSyncStore,
   diffEntryPatch,
@@ -635,5 +636,30 @@ describe('Client IndexedDB Memory Fallback & Sync Engine', () => {
     const dayMin = await bridge.getDayMinuteBuckets(stopRes.session.dateKey);
     const totalMinSteps = dayMin.buckets.reduce((acc, [, s]) => acc + s, 0);
     assert.equal(totalMinSteps, stopRes.session.meta.steps);
+  });
+
+  it('mirrors remote walk metadata edits and tombstone deletions down to native Android SQLite', async () => {
+    const calls = [];
+    const mockBridge = {
+      isNativeAndroid: () => true,
+      async updateWalkMeta(sessionId, patch) {
+        calls.push({ op: 'updateWalkMeta', sessionId, patch });
+        return { ok: true };
+      },
+      async deleteWalkSession(sessionId) {
+        calls.push({ op: 'deleteWalkSession', sessionId });
+        return { ok: true };
+      },
+    };
+
+    const applied = await applyRemoteWalkChangesToNative(mockBridge, [
+      { id: 'w-1', meta: { title: 'Updated Loop', notes: 'From desktop' }, deletedAt: null },
+      { id: 'w-2', meta: { title: 'Gone' }, deletedAt: '2026-12-13T07:05:00.000Z' },
+    ]);
+    assert.equal(applied, 2);
+    assert.deepEqual(calls, [
+      { op: 'updateWalkMeta', sessionId: 'w-1', patch: { title: 'Updated Loop', notes: 'From desktop' } },
+      { op: 'deleteWalkSession', sessionId: 'w-2' },
+    ]);
   });
 });

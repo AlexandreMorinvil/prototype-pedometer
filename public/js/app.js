@@ -40,6 +40,7 @@ import {
 } from '../shared/pedometer-precision.js';
 import {
   applyRemoteEntryChangesToNative,
+  applyRemoteWalkChangesToNative,
   createLiveStepSyncThrottler,
   createMinuteBucketsSyncThrottler,
   createSyncStore,
@@ -2766,6 +2767,7 @@ async function bootstrap() {
     const today = getToday();
     const remoteEntries = details?.remoteEntryChanges || [];
     const remoteSettings = details?.remoteSettingChanges || [];
+    const remoteWalks = details?.remoteWalkChanges || [];
 
     if (nativeBridge.isNativeAndroid()) {
       if (remoteEntries.length > 0) {
@@ -2776,6 +2778,9 @@ async function bootstrap() {
           state.liveTodayOverride = null;
         }
         await applyRemoteEntryChangesToNative(nativeBridge, remoteEntries);
+      }
+      if (remoteWalks.length > 0) {
+        await applyRemoteWalkChangesToNative(nativeBridge, remoteWalks);
       }
       if (remoteSettings.some((s) => s.section === 'pedometerTracking')) {
         const nextTracking = getNormalizedSettings().pedometerTracking;

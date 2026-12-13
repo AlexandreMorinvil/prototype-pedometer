@@ -1093,6 +1093,36 @@ export async function applyRemoteEntryChangesToNative(nativeBridge, remoteEntryC
 }
 
 /**
+ * Mirrors genuine remote server walk session metadata edits and tombstone deletions
+ * down into Native Android SQLite so desktop edits stay persisted on-device and
+ * remotely deleted walks cannot be resurrected by native reconciliation on relaunch.
+ */
+export async function applyRemoteWalkChangesToNative(nativeBridge, remoteWalkChanges = []) {
+  if (!nativeBridge?.isNativeAndroid?.() || !Array.isArray(remoteWalkChanges) || remoteWalkChanges.length === 0) {
+    return 0;
+  }
+  let applied = 0;
+  for (const change of remoteWalkChanges) {
+    if (!change?.id) continue;
+    if (change.deletedAt) {
+      if (typeof nativeBridge.deleteWalkSession === 'function') {
+        await nativeBridge.deleteWalkSession(change.id);
+        applied += 1;
+      }
+    } else if (change.meta && typeof nativeBridge.updateWalkMeta === 'function') {
+      const patch = {};
+      if (typeof change.meta.title === 'string') patch.title = change.meta.title;
+      if (typeof change.meta.notes === 'string') patch.notes = change.meta.notes;
+      if (Object.keys(patch).length > 0) {
+        await nativeBridge.updateWalkMeta(change.id, patch);
+        applied += 1;
+      }
+    }
+  }
+  return applied;
+}
+
+/**
  * Throttles live step ticks to the sync outbox:
  * - Flushes immediately when step delta >= `stepThreshold` (default 20 steps)
  *   or when the calendar date changes.
