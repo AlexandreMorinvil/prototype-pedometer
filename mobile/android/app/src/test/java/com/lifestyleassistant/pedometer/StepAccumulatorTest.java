@@ -20,11 +20,13 @@ public class StepAccumulatorTest {
 
     private static final TimeZone UTC = TimeZone.getTimeZone("UTC");
 
-    /** In-memory fake Storage capturing all DB writes, day creations, and pruning calls. */
+    /** In-memory fake Storage capturing all DB writes, minute writes, day creations, and pruning calls. */
     private static final class FakeStorage implements StepAccumulator.Storage {
         final Map<Integer, int[]> stepsByDate = new HashMap<>();
         final Map<Integer, long[]> durByDate = new HashMap<>();
+        final Map<Integer, Map<Integer, int[]>> minuteByDate = new HashMap<>();
         final List<String> writeLog = new ArrayList<>();
+        final List<String> minuteWriteLog = new ArrayList<>();
         final List<Integer> ensuredDates = new ArrayList<>();
         final List<Integer> prunedTodayDates = new ArrayList<>();
 
@@ -34,6 +36,22 @@ public class StepAccumulatorTest {
             stepsByDate.get(dateInt)[hour] += (int) deltaSteps;
             durByDate.get(dateInt)[hour] += deltaDurationMs;
             writeLog.add(dateInt + ":h" + hour + ":+" + deltaSteps + ":+" + deltaDurationMs);
+        }
+
+        @Override
+        public void addMinuteDelta(int dateInt, int minuteOfDay, long deltaSteps, long deltaDurationMs) {
+            if (!minuteByDate.containsKey(dateInt)) {
+                minuteByDate.put(dateInt, new HashMap<>());
+            }
+            Map<Integer, int[]> dayMins = minuteByDate.get(dateInt);
+            int[] cur = dayMins.get(minuteOfDay);
+            if (cur == null) {
+                cur = new int[]{0, 0};
+                dayMins.put(minuteOfDay, cur);
+            }
+            cur[0] += (int) deltaSteps;
+            cur[1] += (int) deltaDurationMs;
+            minuteWriteLog.add(dateInt + ":m" + minuteOfDay + ":+" + deltaSteps + ":+" + deltaDurationMs);
         }
 
         @Override
@@ -293,5 +311,90 @@ public class StepAccumulatorTest {
         assertEquals(120, afterWalk.hourSteps);
         assertEquals(500, storage.stepsByDate.get(20261212)[8]);
         assertEquals(120, storage.stepsByDate.get(20261212)[11]);
+    }
+
+    @Test
+    public void sparseMinuteDualWriteAcrossMinuteHourAndMidnightRollovers() {
+        FakeStorage storage = new FakeStorage();
+        RecordingListener listener = new RecordingListener();
+        long t0 = utcMillis(2026, 12, 12, 23, 58, 10); // minute 1438
+
+        StepAccumulator acc = new StepAccumulator(storage, listener, t0, UTC);
+        assertEquals(1438, acc.getActiveMinute());
+
+        // 10 steps in minute 1438 -> buffered in both hourly and minute pending
+        acc.addSteps(10, 6_000L, t0 + 10_000L);
+        assertTrue(storage.writeLog.isEmpty());
+        assertTrue(storage.minuteWriteLog.isEmpty());
+
+        // Next event arrives in minute 1439 (same hour 23) -> flushes minute 1438 immediately, hourly still pending
+        long tMin1439 = utcMillis(2026, 12, 12, 23, 59, 5);
+        acc.addSteps(6, 3_600L, tMin1439);
+        assertTrue("Hourly under 20 steps stays buffered until rollover/checkpoint", storage.writeLog.isEmpty());
+        assertEquals(1, storage.minuteWriteLog.size());
+        assertEquals("20261212:m1438:+10:+6000", storage.minuteWriteLog.get(0));
+        assertEquals(1439, acc.getActiveMinute());
+        assertEquals(6, acc.getPendingMinuteSteps());
+
+        // Midnight rollover -> flushes both hourly (16) and minute 1439 (6)
+        long tMidnight = utcMillis(2026, 12, 13, 0, 0, 5);
+        acc.addSteps(0, 0L, tMidnight);
+        assertEquals(1, storage.writeLog.size());
+        assertEquals("20261212:h23:+16:+9600", storage.writeLog.get(0));
+        assertEquals(2, storage.minuteWriteLog.size());
+        assertEquals("20261212:m1439:+6:+3600", storage.minuteWriteLog.get(1));
+
+        // Verify sum of minute buckets equals hourly total for hour 23
+        Map<Integer, int[]> day1Mins = storage.minuteByDate.get(20261212);
+        assertEquals(2, day1Mins.size());
+        assertEquals(10, day1Mins.get(1438)[0]);
+        assertEquals(6, day1Mins.get(1439)[0]);
+        assertEquals(16, storage.stepsByDate.get(20261212)[23]);
+    }
+
+    @Test
+    public void zeroStepSilenceWritesZeroEmptyMinuteRows() {
+        FakeStorage storage = new FakeStorage();
+        RecordingListener listener = new RecordingListener();
+        long t0 = utcMillis(2026, 12, 12, 8, 0, 0);
+
+        StepAccumulator acc = new StepAccumulator(storage, listener, t0, UTC);
+        // Simulate idle ticks across minutes, hours, and midnight with 0 steps
+        acc.addSteps(0, 0L, utcMillis(2026, 12, 12, 8, 1, 0));
+        acc.addSteps(0, 0L, utcMillis(2026, 12, 12, 9, 0, 0));
+        acc.addSteps(0, 0L, utcMillis(2026, 12, 13, 0, 0, 1));
+        acc.flush();
+
+        assertTrue("No empty minute rows should ever be written", storage.minuteWriteLog.isEmpty());
+        assertTrue(storage.minuteByDate.isEmpty());
+    }
+
+    @Test
+    public void distributesSameHourDozeBatchAcrossMinutesAndNotifiesObserver() {
+        FakeStorage storage = new FakeStorage();
+        RecordingListener listener = new RecordingListener();
+        List<Integer> observedDeltas = new ArrayList<>();
+
+        long t0 = utcMillis(2026, 12, 12, 10, 10, 0); // minute 610
+        StepAccumulator acc = new StepAccumulator(storage, listener, t0, UTC);
+        acc.setStepDeltaObserver((deltaSteps, deltaDurationMs, nowWallMs) -> observedDeltas.add(deltaSteps));
+
+        // 120 steps delivered after 3 minutes (10:10 -> 10:13, span = 4 minutes [610..613], dt = 180s <= 120*1.5s)
+        long tBatch = utcMillis(2026, 12, 12, 10, 13, 0);
+        acc.addSteps(120, 72_000L, tBatch);
+
+        assertEquals(1, observedDeltas.size());
+        assertEquals(Integer.valueOf(120), observedDeltas.get(0));
+
+        // 120 >= 20 so checkpoint flushes everything; sum across minutes 610..613 must equal 120
+        Map<Integer, int[]> dayMins = storage.minuteByDate.get(20261212);
+        assertEquals(4, dayMins.size());
+        int sumMinSteps = 0;
+        for (int m = 610; m <= 613; m++) {
+            assertEquals(30, dayMins.get(m)[0]);
+            sumMinSteps += dayMins.get(m)[0];
+        }
+        assertEquals(120, sumMinSteps);
+        assertEquals(120, storage.stepsByDate.get(20261212)[10]);
     }
 }

@@ -32,9 +32,16 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.TimeZone;
+import java.util.TreeMap;
+import java.util.UUID;
 
 /**
  * Capacitor 7 native plugin bridging the web UI to Android's step-tracking engine,
@@ -52,6 +59,13 @@ import java.util.TimeZone;
                 @Permission(
                         alias = "notifications",
                         strings = { Manifest.permission.POST_NOTIFICATIONS }
+                ),
+                @Permission(
+                        alias = "location",
+                        strings = {
+                                Manifest.permission.ACCESS_COARSE_LOCATION,
+                                Manifest.permission.ACCESS_FINE_LOCATION
+                        }
                 )
         }
 )
@@ -91,11 +105,29 @@ public class PedometerPlugin extends Plugin {
                 }
             };
 
+    private static final WalkSessionService.WalkEventListener WALK_EVENT_BRIDGE =
+            new WalkSessionService.WalkEventListener() {
+                @Override
+                public void onWalkUpdate(WalkSessionService.LiveState state) {
+                    dispatchWalkUpdate(state);
+                }
+
+                @Override
+                public void onWalkFinished(
+                        PedometerDbHelper.WalkSessionRecord session,
+                        List<WalkSessionMath.Point> points,
+                        boolean discarded
+                ) {
+                    dispatchWalkFinished(session, points, discarded);
+                }
+            };
+
     @Override
     public void load() {
         super.load();
         activeInstance = new WeakReference<>(this);
         StepTrackingService.setEventListener(SERVICE_EVENT_BRIDGE);
+        WalkSessionService.setEventListener(WALK_EVENT_BRIDGE);
         PedometerAlarmScheduler.ensureNotificationChannel(getContext());
     }
 
@@ -173,6 +205,34 @@ public class PedometerPlugin extends Plugin {
         JSObject payload = new JSObject();
         payload.put("message", (message == null || message.isEmpty()) ? JSONObject.NULL : message);
         plugin.notifyListeners("sensorHealthWarning", payload);
+    }
+
+    public static void dispatchWalkUpdate(WalkSessionService.LiveState state) {
+        PedometerPlugin plugin = activeInstance.get();
+        if (plugin == null || state == null) {
+            return;
+        }
+        plugin.notifyListeners("walkUpdate", buildLiveWalkObject(state));
+    }
+
+    public static void dispatchWalkFinished(
+            PedometerDbHelper.WalkSessionRecord session,
+            List<WalkSessionMath.Point> points,
+            boolean discarded
+    ) {
+        PedometerPlugin plugin = activeInstance.get();
+        if (plugin == null) {
+            return;
+        }
+        JSObject payload = new JSObject();
+        payload.put("discarded", discarded);
+        payload.put("session", session != null ? buildWalkSessionObject(session) : JSONObject.NULL);
+        if (!discarded && session != null && points != null) {
+            payload.put("compactTrack", parseCompactTrackJsArray(session.startedAtMs, points));
+        } else {
+            payload.put("compactTrack", new JSArray());
+        }
+        plugin.notifyListeners("walkFinished", payload);
     }
 
     // -------------------------------------------------------------------------
@@ -756,6 +816,520 @@ public class PedometerPlugin extends Plugin {
         call.resolve(res);
     }
 
+    @PluginMethod
+    public void requestLocationPermission(PluginCall call) {
+        Context ctx = getContext();
+        if (CapabilityDetector.hasFineLocationPermission(ctx)) {
+            JSObject res = buildPermissionsStatusObject(ctx);
+            res.put("status", "granted");
+            call.resolve(res);
+            return;
+        }
+        requestPermissionForAlias("location", call, "locationPermissionCallback");
+    }
+
+    @PermissionCallback
+    private void locationPermissionCallback(PluginCall call) {
+        Context ctx = getContext();
+        JSObject res = buildPermissionsStatusObject(ctx);
+        res.put("status", res.getString("locationFine"));
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void openLocationSettings(PluginCall call) {
+        Context ctx = getContext();
+        Intent primary = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+        Intent fallback = new Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + ctx.getPackageName())
+        );
+        startSettingsIntent(ctx, primary, fallback);
+        JSObject res = new JSObject();
+        res.put("ok", true);
+        res.put("gpsProviderEnabled", CapabilityDetector.isGpsProviderEnabled(ctx));
+        call.resolve(res);
+    }
+
+    // -------------------------------------------------------------------------
+    // Precision 1-Minute Steps (v2 SQLite minute_steps)
+    // -------------------------------------------------------------------------
+
+    @PluginMethod
+    public void getDayMinuteBuckets(PluginCall call) {
+        String dateKey = call.getString("dateKey");
+        if (dateKey == null || dateKey.isEmpty()) {
+            call.reject("Missing dateKey");
+            return;
+        }
+        int dateInt;
+        try {
+            dateInt = PedometerDbHelper.dateKeyToInt(dateKey);
+        } catch (IllegalArgumentException e) {
+            call.reject("Invalid dateKey: " + dateKey);
+            return;
+        }
+
+        Context ctx = getContext();
+        PedometerDbHelper db = PedometerDbHelper.getInstance(ctx);
+        List<PedometerDbHelper.MinuteBucket> stored = db.getDayMinuteBuckets(dateInt);
+
+        Map<Integer, long[]> merged = new TreeMap<>();
+        for (PedometerDbHelper.MinuteBucket b : stored) {
+            merged.put(b.minute, new long[]{b.steps, b.durationMs});
+        }
+
+        // Merge any live un-flushed pending minute delta if querying today while service is running
+        StepAccumulator.Snapshot liveSnap = StepTrackingService.isRunning()
+                ? StepTrackingService.getLatestSnapshot()
+                : null;
+        if (liveSnap != null && liveSnap.todayDateInt == dateInt && liveSnap.pendingMinuteSteps > 0) {
+            int min = liveSnap.activeMinute;
+            if (min >= 0 && min <= 1439) {
+                long[] acc = merged.get(min);
+                if (acc == null) {
+                    acc = new long[]{0L, 0L};
+                    merged.put(min, acc);
+                }
+                acc[0] = Math.min(PedometerDbHelper.MAX_MINUTE_STEPS, acc[0] + liveSnap.pendingMinuteSteps);
+                acc[1] = Math.min(PedometerDbHelper.MAX_MINUTE_DURATION_MS, acc[1] + liveSnap.pendingMinuteDurationMs);
+            }
+        }
+
+        JSArray arr = new JSArray();
+        for (Map.Entry<Integer, long[]> entry : merged.entrySet()) {
+            JSArray tuple = new JSArray();
+            tuple.put(entry.getKey());
+            tuple.put(entry.getValue()[0]);
+            tuple.put(entry.getValue()[1]);
+            arr.put(tuple);
+        }
+
+        JSObject res = new JSObject();
+        res.put("dateKey", dateKey);
+        res.put("buckets", arr);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void replaceDayMinuteBuckets(PluginCall call) {
+        String dateKey = call.getString("dateKey");
+        if (dateKey == null || dateKey.isEmpty()) {
+            call.reject("Missing dateKey");
+            return;
+        }
+        int dateInt;
+        try {
+            dateInt = PedometerDbHelper.dateKeyToInt(dateKey);
+        } catch (IllegalArgumentException e) {
+            call.reject("Invalid dateKey: " + dateKey);
+            return;
+        }
+
+        JSArray rawBuckets = call.getArray("buckets");
+        List<PedometerDbHelper.MinuteBucket> parsed = new ArrayList<>();
+        if (rawBuckets != null) {
+            for (int i = 0; i < rawBuckets.length(); i++) {
+                JSONArray tuple = rawBuckets.optJSONArray(i);
+                if (tuple != null && tuple.length() >= 2) {
+                    int min = tuple.optInt(0, -1);
+                    int steps = tuple.optInt(1, 0);
+                    long durMs = tuple.length() >= 3 ? tuple.optLong(2, 0L) : 0L;
+                    if (min >= 0 && min <= 1439 && steps > 0) {
+                        parsed.add(new PedometerDbHelper.MinuteBucket(min, steps, Math.max(0L, durMs)));
+                    }
+                    continue;
+                }
+                JSONObject obj = rawBuckets.optJSONObject(i);
+                if (obj != null) {
+                    int min = obj.optInt("minute", obj.optInt("minuteOfDay", -1));
+                    int steps = obj.optInt("steps", obj.optInt("stepCount", 0));
+                    long durMs = obj.optLong("activeDurationMs", obj.optLong("durationMs", 0L));
+                    if (min >= 0 && min <= 1439 && steps > 0) {
+                        parsed.add(new PedometerDbHelper.MinuteBucket(min, steps, Math.max(0L, durMs)));
+                    }
+                }
+            }
+        }
+
+        PedometerDbHelper db = PedometerDbHelper.getInstance(getContext());
+        int count = db.replaceDayMinuteBuckets(dateInt, parsed);
+
+        JSObject res = new JSObject();
+        res.put("ok", true);
+        res.put("dateKey", dateKey);
+        res.put("count", count);
+        call.resolve(res);
+    }
+
+    // -------------------------------------------------------------------------
+    // Explicit GPS Walk Sessions (WalkSessionService + SQLite v2)
+    // -------------------------------------------------------------------------
+
+    @PluginMethod
+    public void startWalkSession(PluginCall call) {
+        Context ctx = getContext();
+        if (!CapabilityDetector.hasAnyLocationPermission(ctx)) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("started", false);
+            res.put("needsPermission", "location");
+            res.put("gpsProviderEnabled", CapabilityDetector.isGpsProviderEnabled(ctx));
+            call.resolve(res);
+            return;
+        }
+
+        if (WalkSessionService.isRunning() && WalkSessionService.getLatestState() != null) {
+            WalkSessionService.LiveState live = WalkSessionService.getLatestState();
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("started", true);
+            res.put("alreadyRunning", true);
+            res.put("sessionId", live.sessionId);
+            res.put("startedAtMs", live.startedAtMs);
+            res.put("dateKey", PedometerDbHelper.dateIntToKey(live.dateInt));
+            res.put("status", live.status);
+            call.resolve(res);
+            return;
+        }
+
+        String title = call.getString("title", "");
+        String sessionId = UUID.randomUUID().toString();
+        long nowMs = System.currentTimeMillis();
+        int dateInt = StepAccumulator.wallMsToDateAndHour(nowMs, TimeZone.getDefault())[0];
+
+        PedometerAlarmScheduler.ensureNotificationChannel(ctx);
+        Intent intent = new Intent(ctx, WalkSessionService.class);
+        intent.setAction(WalkSessionService.ACTION_START_WALK);
+        intent.putExtra(WalkSessionService.EXTRA_SESSION_ID, sessionId);
+        if (title != null && !title.trim().isEmpty()) {
+            intent.putExtra(WalkSessionService.EXTRA_TITLE, title.trim());
+        }
+
+        boolean started = PedometerAlarmScheduler.startWalkSessionService(ctx, intent);
+        JSObject res = new JSObject();
+        res.put("ok", started);
+        res.put("started", started);
+        res.put("sessionId", sessionId);
+        res.put("startedAtMs", nowMs);
+        res.put("dateKey", PedometerDbHelper.dateIntToKey(dateInt));
+        res.put("status", started ? PedometerDbHelper.WALK_STATUS_RECORDING : "error");
+        res.put("gpsProviderEnabled", CapabilityDetector.isGpsProviderEnabled(ctx));
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void pauseWalkSession(PluginCall call) {
+        Context ctx = getContext();
+        if (!WalkSessionService.isRunning()) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("error", "No active walk session");
+            call.resolve(res);
+            return;
+        }
+        Intent intent = new Intent(ctx, WalkSessionService.class);
+        intent.setAction(WalkSessionService.ACTION_PAUSE_WALK);
+        boolean sent = PedometerAlarmScheduler.startWalkSessionService(ctx, intent);
+        JSObject res = new JSObject();
+        res.put("ok", sent);
+        res.put("status", PedometerDbHelper.WALK_STATUS_PAUSED);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void resumeWalkSession(PluginCall call) {
+        Context ctx = getContext();
+        if (!CapabilityDetector.hasAnyLocationPermission(ctx)) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("started", false);
+            res.put("needsPermission", "location");
+            call.resolve(res);
+            return;
+        }
+
+        String requestedId = call.getString("sessionId");
+        PedometerAlarmScheduler.ensureNotificationChannel(ctx);
+        Intent intent = new Intent(ctx, WalkSessionService.class);
+        intent.setAction(WalkSessionService.ACTION_RESUME_WALK);
+        if (requestedId != null && !requestedId.isEmpty()) {
+            intent.putExtra(WalkSessionService.EXTRA_SESSION_ID, requestedId);
+        }
+
+        boolean sent = PedometerAlarmScheduler.startWalkSessionService(ctx, intent);
+        JSObject res = new JSObject();
+        res.put("ok", sent);
+        res.put("started", sent);
+        res.put("status", sent ? PedometerDbHelper.WALK_STATUS_RECORDING : "error");
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void stopWalkSession(PluginCall call) {
+        Context ctx = getContext();
+        boolean discard = Boolean.TRUE.equals(call.getBoolean("discard", false));
+        String title = call.getString("title");
+        String notes = call.getString("notes");
+        String requestedId = call.getString("sessionId");
+
+        if (WalkSessionService.isRunning()) {
+            WalkSessionService.setPendingStopCallback((session, points, wasDiscarded) -> {
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put("discarded", wasDiscarded);
+                res.put("session", session != null ? buildWalkSessionObject(session) : JSONObject.NULL);
+                if (!wasDiscarded && session != null) {
+                    res.put("compactTrack", parseCompactTrackJsArray(session.startedAtMs, points));
+                } else {
+                    res.put("compactTrack", new JSArray());
+                }
+                call.resolve(res);
+            });
+
+            Intent intent = new Intent(ctx, WalkSessionService.class);
+            intent.setAction(WalkSessionService.ACTION_STOP_WALK);
+            intent.putExtra(WalkSessionService.EXTRA_DISCARD, discard);
+            if (title != null) {
+                intent.putExtra(WalkSessionService.EXTRA_TITLE, title);
+            }
+            if (notes != null) {
+                intent.putExtra(WalkSessionService.EXTRA_NOTES, notes);
+            }
+            boolean sent = PedometerAlarmScheduler.startWalkSessionService(ctx, intent);
+            if (!sent) {
+                WalkSessionService.setPendingStopCallback(null);
+                JSObject res = new JSObject();
+                res.put("ok", false);
+                res.put("error", "Failed to deliver stop command to WalkSessionService");
+                call.resolve(res);
+            }
+            return;
+        }
+
+        // Crash-recovery / interrupted session finalization path when service is not running
+        PedometerDbHelper db = PedometerDbHelper.getInstance(ctx);
+        PedometerDbHelper.WalkSessionRecord target = (requestedId != null && !requestedId.isEmpty())
+                ? db.getWalkSession(requestedId)
+                : db.getActiveWalkSession();
+        if (target == null) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("error", "No active or interrupted walk session found");
+            call.resolve(res);
+            return;
+        }
+
+        WalkSessionService.FinalizedWalk finalized = WalkSessionService.finalizeSessionFromDb(
+                ctx,
+                target.id,
+                discard,
+                title,
+                notes
+        );
+        dispatchWalkFinished(finalized.session, finalized.points, finalized.discarded);
+
+        JSObject res = new JSObject();
+        res.put("ok", true);
+        res.put("discarded", finalized.discarded);
+        res.put("session", finalized.session != null ? buildWalkSessionObject(finalized.session) : JSONObject.NULL);
+        if (!finalized.discarded && finalized.session != null) {
+            res.put("compactTrack", parseCompactTrackJsArray(finalized.session.startedAtMs, finalized.points));
+        } else {
+            res.put("compactTrack", new JSArray());
+        }
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getActiveWalkSession(PluginCall call) {
+        Context ctx = getContext();
+        WalkSessionService.LiveState live = WalkSessionService.isRunning()
+                ? WalkSessionService.getLatestState()
+                : null;
+        if (live != null) {
+            JSObject res = new JSObject();
+            res.put("active", true);
+            res.put("needsRecovery", false);
+            res.put("session", buildLiveWalkObject(live));
+            call.resolve(res);
+            return;
+        }
+
+        PedometerDbHelper db = PedometerDbHelper.getInstance(ctx);
+        PedometerDbHelper.WalkSessionRecord recovered = db.getActiveWalkSession();
+        if (recovered != null) {
+            JSObject res = new JSObject();
+            res.put("active", true);
+            res.put("needsRecovery", true);
+            res.put("session", buildWalkSessionObject(recovered));
+            call.resolve(res);
+            return;
+        }
+
+        JSObject res = new JSObject();
+        res.put("active", false);
+        res.put("needsRecovery", false);
+        res.put("session", JSONObject.NULL);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getWalkSessions(PluginCall call) {
+        String fromKey = call.getString("fromDateKey");
+        String toKey = call.getString("toDateKey");
+        int startDateInt = 0;
+        int endDateInt = 0;
+        try {
+            if (fromKey != null && !fromKey.isEmpty()) {
+                startDateInt = PedometerDbHelper.dateKeyToInt(fromKey);
+            }
+            if (toKey != null && !toKey.isEmpty()) {
+                endDateInt = PedometerDbHelper.dateKeyToInt(toKey);
+            }
+        } catch (IllegalArgumentException e) {
+            call.reject("Invalid dateKey range: " + e.getMessage());
+            return;
+        }
+
+        PedometerDbHelper db = PedometerDbHelper.getInstance(getContext());
+        List<PedometerDbHelper.WalkSessionRecord> records = db.getWalkSessions(startDateInt, endDateInt);
+        JSArray arr = new JSArray();
+        for (PedometerDbHelper.WalkSessionRecord rec : records) {
+            arr.put(buildWalkSessionObject(rec));
+        }
+
+        JSObject res = new JSObject();
+        res.put("sessions", arr);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getWalkTrack(PluginCall call) {
+        String sessionId = call.getString("sessionId");
+        if (sessionId == null || sessionId.isEmpty()) {
+            call.reject("Missing sessionId");
+            return;
+        }
+
+        PedometerDbHelper db = PedometerDbHelper.getInstance(getContext());
+        PedometerDbHelper.WalkSessionRecord session = db.getWalkSession(sessionId);
+        List<PedometerDbHelper.WalkPointRecord> rawPoints = db.getWalkPoints(sessionId);
+        List<WalkSessionMath.Point> mathPoints = WalkSessionService.toMathPoints(rawPoints);
+
+        long startedAtMs = session != null
+                ? session.startedAtMs
+                : (rawPoints.isEmpty() ? 0L : rawPoints.get(0).tsMs);
+
+        JSArray pointsArr = new JSArray();
+        for (WalkSessionMath.Point pt : mathPoints) {
+            pointsArr.put(buildPointObject(pt));
+        }
+
+        JSObject res = new JSObject();
+        res.put("sessionId", sessionId);
+        res.put("startedAt", formatIsoUtc(startedAtMs));
+        res.put("startedAtMs", startedAtMs);
+        res.put("pointCount", mathPoints.size());
+        res.put("points", pointsArr);
+        res.put("compactTrack", parseCompactTrackJsArray(startedAtMs, mathPoints));
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void updateWalkMeta(PluginCall call) {
+        String sessionId = call.getString("sessionId");
+        if (sessionId == null || sessionId.isEmpty()) {
+            call.reject("Missing sessionId");
+            return;
+        }
+        String title = call.hasOption("title") ? call.getString("title") : null;
+        String notes = call.hasOption("notes") ? call.getString("notes") : null;
+
+        PedometerDbHelper db = PedometerDbHelper.getInstance(getContext());
+        boolean updated = db.updateWalkMeta(sessionId, title, notes, System.currentTimeMillis());
+        PedometerDbHelper.WalkSessionRecord rec = db.getWalkSession(sessionId);
+
+        JSObject res = new JSObject();
+        res.put("ok", updated);
+        res.put("session", rec != null ? buildWalkSessionObject(rec) : JSONObject.NULL);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void deleteWalkSession(PluginCall call) {
+        String sessionId = call.getString("sessionId");
+        if (sessionId == null || sessionId.isEmpty()) {
+            call.reject("Missing sessionId");
+            return;
+        }
+        PedometerDbHelper db = PedometerDbHelper.getInstance(getContext());
+        boolean deleted = db.softDeleteWalkSession(sessionId, System.currentTimeMillis());
+
+        JSObject res = new JSObject();
+        res.put("ok", deleted);
+        res.put("sessionId", sessionId);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void shareGpxFile(PluginCall call) {
+        String gpxXml = call.getString("gpxXml");
+        if (gpxXml == null || gpxXml.trim().isEmpty()) {
+            call.reject("Missing gpxXml");
+            return;
+        }
+        String rawName = call.getString("filename", "walk.gpx");
+        String safeName = sanitizeGpxFilename(rawName, call.getString("sessionId", "walk"));
+
+        Context ctx = getContext();
+        File gpxDir = new File(ctx.getCacheDir(), "gpx");
+        if (!gpxDir.exists() && !gpxDir.mkdirs()) {
+            call.reject("Failed to create gpx cache directory");
+            return;
+        }
+
+        File gpxFile = new File(gpxDir, safeName);
+        try (FileOutputStream fos = new FileOutputStream(gpxFile)) {
+            fos.write(gpxXml.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+        } catch (IOException e) {
+            call.reject("Failed to write GPX file: " + e.getMessage());
+            return;
+        }
+
+        try {
+            Uri contentUri = FileProvider.getUriForFile(
+                    ctx,
+                    ctx.getPackageName() + ".fileprovider",
+                    gpxFile
+            );
+            Intent sendIntent = new Intent(Intent.ACTION_SEND);
+            sendIntent.setType("application/gpx+xml");
+            sendIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+            sendIntent.putExtra(Intent.EXTRA_SUBJECT, safeName);
+            sendIntent.setClipData(ClipData.newRawUri("Walk GPX", contentUri));
+            sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+            Intent chooser = Intent.createChooser(sendIntent, "Export Walk GPX");
+            Activity activity = getActivity();
+            if (activity != null) {
+                activity.startActivity(chooser);
+            } else {
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(chooser);
+            }
+
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("filename", safeName);
+            call.resolve(res);
+        } catch (Exception e) {
+            Log.e(TAG, "shareGpxFile failed: " + e.getMessage(), e);
+            call.reject("Failed to share GPX file: " + e.getMessage());
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Builders & Helpers
     // -------------------------------------------------------------------------
@@ -849,16 +1423,32 @@ public class PedometerPlugin extends Plugin {
         boolean exactAlarmsGranted = PedometerAlarmScheduler.canScheduleExactAlarms(ctx);
         boolean batteryIgnored = PedometerAlarmScheduler.isBatteryOptimizationIgnored(ctx);
 
+        boolean locationFineGranted = CapabilityDetector.hasFineLocationPermission(ctx);
+        boolean locationCoarseGranted = CapabilityDetector.hasCoarseLocationPermission(ctx);
+        PermissionState locPs = getPermissionState("location");
+        String locationFineState = locationFineGranted
+                ? "granted"
+                : (locPs == PermissionState.DENIED ? "denied" : "prompt");
+        String locationCoarseState = locationCoarseGranted
+                ? "granted"
+                : (locPs == PermissionState.DENIED ? "denied" : "prompt");
+        boolean gpsProviderEnabled = CapabilityDetector.isGpsProviderEnabled(ctx);
+
         JSObject obj = new JSObject();
         obj.put("activityRecognitionGranted", arGranted);
         obj.put("notificationsGranted", notifGranted);
         obj.put("exactAlarmsGranted", exactAlarmsGranted);
         obj.put("batteryOptimizationIgnored", batteryIgnored);
+        obj.put("locationFineGranted", locationFineGranted);
+        obj.put("locationCoarseGranted", locationCoarseGranted);
+        obj.put("gpsProviderEnabled", gpsProviderEnabled);
         obj.put("apiLevel", Build.VERSION.SDK_INT);
 
         // Aliases consumed by web UI state
         obj.put("activityRecognition", arState);
         obj.put("notifications", notifState);
+        obj.put("locationFine", locationFineState);
+        obj.put("locationCoarse", locationCoarseState);
         obj.put("canScheduleExactAlarms", exactAlarmsGranted);
         obj.put("ignoringBatteryOptimizations", batteryIgnored);
         return obj;
@@ -946,6 +1536,128 @@ public class PedometerPlugin extends Plugin {
 
     private static int getTodayDateInt() {
         return StepAccumulator.wallMsToDateAndHour(System.currentTimeMillis(), TimeZone.getDefault())[0];
+    }
+
+    private static JSObject buildLiveWalkObject(WalkSessionService.LiveState state) {
+        JSObject obj = new JSObject();
+        obj.put("sessionId", state.sessionId);
+        obj.put("id", state.sessionId);
+        obj.put("dateKey", PedometerDbHelper.dateIntToKey(state.dateInt));
+        obj.put("startedAt", formatIsoUtc(state.startedAtMs));
+        obj.put("startedAtMs", state.startedAtMs);
+        obj.put("status", state.status);
+        obj.put("title", state.title);
+        obj.put("notes", state.notes);
+        obj.put("steps", state.steps);
+        obj.put("activeDurationMs", state.activeDurationMs);
+        obj.put("pausedDurationMs", state.pausedDurationMs);
+        obj.put("gpsDistanceM", state.gpsDistanceM);
+        obj.put("stepDistanceM", state.stepDistanceM);
+        obj.put("avgSpeedMps", state.avgSpeedMps);
+        obj.put("elevationGainM", state.elevationGainM);
+        obj.put("latestPoint", state.latestPoint != null ? buildPointObject(state.latestPoint) : JSONObject.NULL);
+        obj.put("pointCount", state.pointCount);
+        obj.put("gpsSignalState", state.gpsSignalState);
+        obj.put("lastAccuracyM", state.lastAccuracyM >= 0f ? state.lastAccuracyM : JSONObject.NULL);
+        return obj;
+    }
+
+    private static JSObject buildWalkSessionObject(PedometerDbHelper.WalkSessionRecord rec) {
+        JSObject meta = new JSObject();
+        meta.put("title", rec.title);
+        meta.put("notes", rec.notes);
+        meta.put("steps", rec.steps);
+        meta.put("activeDurationMs", rec.activeDurationMs);
+        meta.put("pausedDurationMs", rec.pausedDurationMs);
+        meta.put("gpsDistanceM", rec.gpsDistanceM);
+        meta.put("stepDistanceM", rec.stepDistanceM);
+        meta.put("avgSpeedMps", rec.avgSpeedMps);
+        meta.put("elevationGainM", rec.elevationGainM);
+        meta.put("bbox", parseJsonObjectOrNull(rec.bboxJson));
+        meta.put("polyline", rec.polyline != null ? rec.polyline : "");
+        meta.put("splits", parseJsonArrayOrEmpty(rec.splitsJson));
+        meta.put("pointCount", rec.pointCount);
+        meta.put("source", "android_gps");
+
+        JSObject obj = new JSObject();
+        obj.put("id", rec.id);
+        obj.put("sessionId", rec.id);
+        obj.put("dateKey", PedometerDbHelper.dateIntToKey(rec.dateInt));
+        obj.put("startedAt", formatIsoUtc(rec.startedAtMs));
+        obj.put("startedAtMs", rec.startedAtMs);
+        obj.put("endedAt", rec.endedAtMs != null ? formatIsoUtc(rec.endedAtMs) : JSONObject.NULL);
+        obj.put("endedAtMs", rec.endedAtMs != null ? rec.endedAtMs : JSONObject.NULL);
+        obj.put("status", rec.status);
+        obj.put("updatedAt", formatIsoUtc(rec.updatedAtMs));
+        obj.put("updatedAtMs", rec.updatedAtMs);
+        obj.put("deletedAt", rec.deletedAtMs != null ? formatIsoUtc(rec.deletedAtMs) : JSONObject.NULL);
+        obj.put("meta", meta);
+        return obj;
+    }
+
+    private static JSObject buildPointObject(WalkSessionMath.Point pt) {
+        JSObject obj = new JSObject();
+        obj.put("tsMs", pt.tsMs);
+        obj.put("lat", pt.lat);
+        obj.put("lon", pt.lon);
+        obj.put("altM", pt.altM != null ? pt.altM : JSONObject.NULL);
+        obj.put("accuracyM", pt.accuracyM);
+        obj.put("speedMps", pt.speedMps);
+        obj.put("cumSteps", pt.cumSteps);
+        if (pt.segmentBreak) {
+            obj.put("segmentBreak", true);
+        }
+        return obj;
+    }
+
+    private static JSArray parseCompactTrackJsArray(long startedAtMs, List<WalkSessionMath.Point> points) {
+        String json = WalkSessionMath.encodeCompactTrackJson(startedAtMs, points);
+        try {
+            return new JSArray(json);
+        } catch (JSONException ignored) {
+            return new JSArray();
+        }
+    }
+
+    private static Object parseJsonObjectOrNull(String json) {
+        if (json == null || json.isEmpty()) {
+            return JSONObject.NULL;
+        }
+        try {
+            return new JSObject(json);
+        } catch (JSONException ignored) {
+            return JSONObject.NULL;
+        }
+    }
+
+    private static JSArray parseJsonArrayOrEmpty(String json) {
+        if (json == null || json.isEmpty()) {
+            return new JSArray();
+        }
+        try {
+            return new JSArray(json);
+        } catch (JSONException ignored) {
+            return new JSArray();
+        }
+    }
+
+    private static String formatIsoUtc(long epochMs) {
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+        sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return sdf.format(new Date(epochMs));
+    }
+
+    private static String sanitizeGpxFilename(String rawName, String fallbackId) {
+        String base = (rawName != null && !rawName.trim().isEmpty()) ? rawName.trim() : ("walk-" + fallbackId + ".gpx");
+        // Strip path separators and unsafe characters
+        base = base.replaceAll("[^a-zA-Z0-9._-]", "_");
+        if (base.isEmpty() || ".".equals(base) || "..".equals(base)) {
+            base = "walk.gpx";
+        }
+        if (!base.toLowerCase(Locale.US).endsWith(".gpx")) {
+            base = base + ".gpx";
+        }
+        return base;
     }
 
     private static String standbySensorName(String mode, boolean preferStepDetector) {

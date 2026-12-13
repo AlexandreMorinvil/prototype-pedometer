@@ -91,6 +91,7 @@ public class StepTrackingService extends Service {
     private static volatile String activeSensorNameStatic = "";
     private static volatile StepAccumulator.Snapshot latestSnapshotStatic;
     private static volatile ServiceEventListener eventListener;
+    private static volatile StepAccumulator.StepDeltaObserver stepDeltaObserverStatic;
 
     public static boolean isRunning() {
         return running;
@@ -110,6 +111,10 @@ public class StepTrackingService extends Service {
 
     public static void setEventListener(ServiceEventListener listener) {
         eventListener = listener;
+    }
+
+    public static void setStepDeltaObserver(StepAccumulator.StepDeltaObserver observer) {
+        stepDeltaObserverStatic = observer;
     }
 
     /** Computes progressive sensor sleep interval per SPEC §3.2.5. */
@@ -280,6 +285,12 @@ public class StepTrackingService extends Service {
                 createAccumulatorListener(),
                 System.currentTimeMillis()
         );
+        accumulator.setStepDeltaObserver((deltaSteps, deltaDurationMs, nowWallMs) -> {
+            StepAccumulator.StepDeltaObserver obs = stepDeltaObserverStatic;
+            if (obs != null) {
+                obs.onRawStepDelta(deltaSteps, deltaDurationMs, nowWallMs);
+            }
+        });
         latestSnapshotStatic = accumulator.getSnapshot();
 
         // Android 14+ foregroundServiceType="health" guard inside onCreate() (SPEC §2.2, §6.1)
@@ -340,10 +351,10 @@ public class StepTrackingService extends Service {
         } else if (ACTION_EDIT_TODAY_RELOAD.equals(action)) {
             sensorHandler.post(() -> {
                 if (accumulator != null) {
-                    int[] dateAndHour = StepAccumulator.wallMsToDateAndHour(
+                    int[] dhm = StepAccumulator.wallMsToDateHourMinute(
                             System.currentTimeMillis(), TimeZone.getDefault()
                     );
-                    StepAccumulator.Snapshot snap = accumulator.reloadFromDb(dateAndHour[0], dateAndHour[1]);
+                    StepAccumulator.Snapshot snap = accumulator.reloadFromDb(dhm[0], dhm[1], dhm[2]);
                     latestSnapshotStatic = snap;
                     updateNotification(true);
                 }
@@ -976,6 +987,32 @@ public class StepTrackingService extends Service {
             @Override
             public void addHourlyDelta(int dateInt, int hour, long deltaSteps, long deltaDurationMs) {
                 db.addHourlyDelta(dateInt, hour, deltaSteps, deltaDurationMs);
+            }
+
+            @Override
+            public void addMinuteDelta(int dateInt, int minuteOfDay, long deltaSteps, long deltaDurationMs) {
+                db.addMinuteDelta(dateInt, minuteOfDay, deltaSteps, deltaDurationMs);
+            }
+
+            @Override
+            public void addHourlyAndMinuteDelta(
+                    int dateInt,
+                    int hour,
+                    long hourlySteps,
+                    long hourlyDurationMs,
+                    int minuteOfDay,
+                    long minuteSteps,
+                    long minuteDurationMs
+            ) {
+                db.addHourlyAndMinuteDelta(
+                        dateInt,
+                        hour,
+                        hourlySteps,
+                        hourlyDurationMs,
+                        minuteOfDay,
+                        minuteSteps,
+                        minuteDurationMs
+                );
             }
 
             @Override

@@ -24,7 +24,9 @@ public final class PedometerAlarmScheduler {
     private static final String TAG = "PedometerAlarmScheduler";
 
     public static final String CHANNEL_TRACKING = "pedometer_tracking_channel";
+    public static final String CHANNEL_WALK_SESSION = "pedometer_walk_session_channel";
     public static final int NOTIF_ID_TRACKING = 5101;
+    public static final int NOTIF_ID_WALK = 5102;
 
     public static final String ACTION_ALARM_AUTO_START = "com.lifestyleassistant.pedometer.ALARM_AUTO_START";
     public static final String ACTION_ALARM_AUTO_STOP = "com.lifestyleassistant.pedometer.ALARM_AUTO_STOP";
@@ -60,6 +62,17 @@ public final class PedometerAlarmScheduler {
         channel.enableVibration(false);
         channel.setShowBadge(false);
         nm.createNotificationChannel(channel);
+
+        NotificationChannel walkChannel = new NotificationChannel(
+                CHANNEL_WALK_SESSION,
+                "Walk GPS recording",
+                NotificationManager.IMPORTANCE_LOW
+        );
+        walkChannel.setDescription("Silent ongoing notification shown while recording a GPS walk.");
+        walkChannel.setSound(null, null);
+        walkChannel.enableVibration(false);
+        walkChannel.setShowBadge(false);
+        nm.createNotificationChannel(walkChannel);
     }
 
     /** Returns true if exact alarms can be scheduled (always true below API 31). */
@@ -243,6 +256,36 @@ public final class PedometerAlarmScheduler {
             return true;
         } catch (SecurityException | IllegalStateException e) {
             Log.w(TAG, "Failed to start StepTrackingService (" + action + "): " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Safely starts or delivers a command intent to {@link WalkSessionService}.
+     */
+    public static boolean startWalkSessionService(Context context, Intent intent) {
+        if (context == null || intent == null) {
+            return false;
+        }
+        Context appCtx = context.getApplicationContext();
+        String action = intent.getAction();
+        if (WalkSessionService.ACTION_STOP_WALK.equals(action) && !WalkSessionService.isRunning()) {
+            return false;
+        }
+        if (!WalkSessionService.ACTION_STOP_WALK.equals(action)
+                && !CapabilityDetector.hasAnyLocationPermission(appCtx)) {
+            Log.w(TAG, "Cannot start location FGS; missing location permission");
+            return false;
+        }
+        try {
+            if (WalkSessionService.isRunning()) {
+                appCtx.startService(intent);
+            } else {
+                ContextCompat.startForegroundService(appCtx, intent);
+            }
+            return true;
+        } catch (SecurityException | IllegalStateException e) {
+            Log.w(TAG, "Failed to start WalkSessionService (" + action + "): " + e.getMessage());
             return false;
         }
     }

@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.hardware.Sensor;
 import android.hardware.SensorManager;
+import android.location.LocationManager;
 import android.os.Build;
 
 import androidx.core.content.ContextCompat;
@@ -99,6 +100,43 @@ public final class CapabilityDetector {
         }
         return ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION)
                 == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** True if ACCESS_FINE_LOCATION is granted (required for high-precision GPS walk recording). */
+    public static boolean hasFineLocationPermission(Context context) {
+        if (context == null) {
+            return false;
+        }
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** True if ACCESS_COARSE_LOCATION is granted. */
+    public static boolean hasCoarseLocationPermission(Context context) {
+        if (context == null) {
+            return false;
+        }
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** True if either fine or coarse location permission is granted (minimum for location FGS). */
+    public static boolean hasAnyLocationPermission(Context context) {
+        return hasFineLocationPermission(context) || hasCoarseLocationPermission(context);
+    }
+
+    /** True if the device GPS location provider is currently enabled in Android settings. */
+    public static boolean isGpsProviderEnabled(Context context) {
+        if (context == null) {
+            return false;
+        }
+        try {
+            LocationManager lm = (LocationManager) context.getApplicationContext()
+                    .getSystemService(Context.LOCATION_SERVICE);
+            return lm != null && lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     /**

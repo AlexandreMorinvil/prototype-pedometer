@@ -159,9 +159,10 @@ public final class HardwareRecoveryHelper {
 
         if (currentCount > savedCount) {
             long missed = Math.min(currentCount - savedCount, MAX_RECOVERED_STEPS);
-            int[] dateAndHour = StepAccumulator.wallMsToDateAndHour(nowWallMs, TimeZone.getDefault());
-            int dateInt = dateAndHour[0];
-            int hour = dateAndHour[1];
+            int[] dhm = StepAccumulator.wallMsToDateHourMinute(nowWallMs, TimeZone.getDefault());
+            int dateInt = dhm[0];
+            int hour = dhm[1];
+            int minuteOfDay = dhm[2];
 
             PedometerDbHelper db = PedometerDbHelper.getInstance(appCtx);
             long avgMsPerStep = db.getMonthlyAverageMsPerStep(dateInt);
@@ -172,7 +173,15 @@ public final class HardwareRecoveryHelper {
 
             long creditedDurationMs = missed * avgMsPerStep;
             db.ensureDayRows(dateInt);
-            db.addHourlyDelta(dateInt, hour, missed, creditedDurationMs);
+            db.addHourlyAndMinuteDelta(
+                    dateInt,
+                    hour,
+                    missed,
+                    creditedDurationMs,
+                    minuteOfDay,
+                    Math.min(missed, PedometerDbHelper.MAX_MINUTE_STEPS),
+                    Math.min(creditedDurationMs, PedometerDbHelper.MAX_MINUTE_DURATION_MS)
+            );
             prefs.saveHardwareStateSync(currentCount, nowWallMs, true);
             return missed;
         }

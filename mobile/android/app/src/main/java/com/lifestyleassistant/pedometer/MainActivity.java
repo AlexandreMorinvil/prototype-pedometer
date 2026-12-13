@@ -34,6 +34,20 @@ public class MainActivity extends BridgeActivity {
         ServiceWatchdogWorker.enqueue(this);
         PedometerAlarmScheduler.scheduleAutoAlarms(this);
 
+        // Crash / process-death recovery for interrupted GPS walks:
+        // transition any dangling 'recording' row to 'paused' so UI offers Resume / Finish & Save.
+        if (!WalkSessionService.isRunning()) {
+            PedometerDbHelper db = PedometerDbHelper.getInstance(this);
+            PedometerDbHelper.WalkSessionRecord dangling = db.getActiveWalkSession();
+            if (dangling != null && PedometerDbHelper.WALK_STATUS_RECORDING.equals(dangling.status)) {
+                db.updateWalkSessionStatus(
+                        dangling.id,
+                        PedometerDbHelper.WALK_STATUS_PAUSED,
+                        System.currentTimeMillis()
+                );
+            }
+        }
+
         PedometerPrefs prefs = PedometerPrefs.getInstance(this);
         if (!prefs.isTracking() || StepTrackingService.isRunning()) {
             return;
