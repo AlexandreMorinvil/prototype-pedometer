@@ -8,7 +8,9 @@
   <title>Pedometer Prototype</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="app.css">
+  <script defer src="vendor/leaflet/leaflet.js"></script>
   <script>
     (function () {
       var saved = null;
@@ -74,6 +76,7 @@
     </div>
   </header>
 
+  <div id="walk-hud-root" class="hud-container"></div>
   <main id="view"><p class="muted center">Loading Pedometer…</p></main>
   <div id="modal-root"></div>
   <div id="toasts" aria-live="polite"></div>

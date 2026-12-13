@@ -45,6 +45,13 @@ export const SLEEP_MAX_INTERVALS = Object.freeze([10, 20, 30]);
 
 export const THEMES = Object.freeze(['light', 'dark']);
 
+export const MAP_TILE_PROVIDERS = Object.freeze({
+  CARTO: 'carto',
+  OSM: 'osm',
+});
+
+export const VALID_MAP_TILE_PROVIDERS = Object.freeze(Object.values(MAP_TILE_PROVIDERS));
+
 export const IMPERIAL_COUNTRIES = new Set(['US', 'LR', 'MM', 'GB']);
 
 export const TIME_HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -121,6 +128,7 @@ export function defaultSettings(localeString) {
       firstDayOfWeek: FIRST_DAY_OF_WEEK.SUNDAY,
       displayDayOfWeek: false,
       theme: 'light',
+      mapTileProvider: MAP_TILE_PROVIDERS.CARTO,
     },
     pedometerTracking: {
       trackingMode: TRACKING_MODES.HARDWARE,
@@ -230,11 +238,16 @@ export function normalizeDisplay(raw = {}, fallback = null) {
     ? src.theme
     : base.theme;
 
+  const mapTileProvider = typeof src.mapTileProvider === 'string' && VALID_MAP_TILE_PROVIDERS.includes(src.mapTileProvider)
+    ? src.mapTileProvider
+    : (base.mapTileProvider || MAP_TILE_PROVIDERS.CARTO);
+
   return {
     distanceUnit,
     firstDayOfWeek,
     displayDayOfWeek: normalizeBoolean(src.displayDayOfWeek, base.displayDayOfWeek),
     theme,
+    mapTileProvider,
   };
 }
 

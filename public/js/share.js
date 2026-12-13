@@ -293,3 +293,209 @@ export async function shareSummarySnapshot({
 
   return { method: 'download', filename, caption, copied };
 }
+
+/**
+ * Generates a JPEG data URL (quality 0.95) for a recorded GPS Walk Route Share Card.
+ */
+export async function renderWalkShareCardJpeg({
+  title,
+  dateLabel,
+  distanceText,
+  distanceUnit,
+  stepsText,
+  durationText,
+  paceText,
+  paceUnit,
+  routeSvgMarkup,
+}) {
+  const colors = getThemeColors();
+  const W = 960;
+  const H = 1080;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = colors.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  const pad = 44;
+  ctx.fillStyle = colors.accent;
+  drawRoundedRect(ctx, pad, pad, 46, 46, 13);
+  ctx.fill();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 24px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('P', pad + 23, pad + 24);
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = colors.text;
+  ctx.font = '800 30px system-ui, -apple-system, sans-serif';
+  ctx.fillText(title || 'Recorded Walk', pad + 62, pad + 26);
+  ctx.fillStyle = colors.muted;
+  ctx.font = '600 20px system-ui, -apple-system, sans-serif';
+  ctx.fillText(`GPS Walk Route • ${dateLabel || ''}`, pad + 62, pad + 52);
+
+  // Route SVG card
+  const mapCardY = 124;
+  const mapCardH = 480;
+  ctx.fillStyle = colors.card;
+  drawRoundedRect(ctx, pad, mapCardY, W - pad * 2, mapCardH, 22);
+  ctx.fill();
+  ctx.strokeStyle = colors.border;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  if (routeSvgMarkup) {
+    const styled = routeSvgMarkup
+      .replace('>', `><style>
+        .walk-svg-canvas { fill: ${colors.bg}; }
+        .walk-svg-grid { stroke: ${colors.border}; stroke-width: 1; opacity: 0.45; }
+        .walk-svg-split-bg { fill: ${colors.card}; stroke: ${colors.accent}; stroke-width: 2; }
+        .walk-svg-split-txt { fill: ${colors.text}; font-family: system-ui, sans-serif; font-size: 11px; font-weight: 800; }
+        .walk-svg-hud-bg { fill: ${colors.card}; stroke: ${colors.border}; stroke-width: 1; opacity: 0.92; }
+        .walk-svg-north-txt { fill: ${colors.text}; font-family: system-ui, sans-serif; font-size: 9px; font-weight: 800; }
+        .walk-svg-scale-txt { fill: ${colors.text}; font-family: system-ui, sans-serif; font-size: 10px; font-weight: 700; }
+        .walk-svg-empty { fill: ${colors.muted}; font-family: system-ui, sans-serif; font-size: 14px; }
+      </style>`)
+      .replaceAll('var(--accent)', colors.accent)
+      .replaceAll('var(--card)', colors.card)
+      .replaceAll('var(--border)', colors.border)
+      .replaceAll('var(--muted)', colors.muted)
+      .replaceAll('var(--text)', colors.text)
+      .replaceAll('var(--bg)', colors.bg);
+
+    const blob = new Blob([styled], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const img = await new Promise((resolve) => {
+      const i = new Image();
+      i.onload = () => { URL.revokeObjectURL(url); resolve(i); };
+      i.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+      i.src = url;
+    });
+    if (img) {
+      ctx.save();
+      drawRoundedRect(ctx, pad + 14, mapCardY + 14, W - pad * 2 - 28, mapCardH - 28, 16);
+      ctx.clip();
+      ctx.drawImage(img, pad + 14, mapCardY + 14, W - pad * 2 - 28, mapCardH - 28);
+      ctx.restore();
+    }
+  }
+
+  // 2x2 Walk Stats grid
+  const gridY = mapCardY + mapCardH + 26;
+  const gap = 20;
+  const cardW = (W - pad * 2 - gap) / 2;
+  const cardH = 175;
+  const stats = [
+    { label: 'GPS Distance', value: distanceText, unit: distanceUnit, accent: true },
+    { label: 'Walk Steps', value: stepsText, unit: 'steps' },
+    { label: 'Active Duration', value: durationText, unit: '' },
+    { label: 'Average Pace', value: paceText, unit: paceUnit },
+  ];
+
+  stats.forEach((item, idx) => {
+    const col = idx % 2;
+    const row = Math.floor(idx / 2);
+    const x = pad + col * (cardW + gap);
+    const y = gridY + row * (cardH + gap);
+
+    if (item.accent) {
+      const grad = ctx.createLinearGradient(x, y, x + cardW, y + cardH);
+      grad.addColorStop(0, colors.isDark ? '#63131b' : '#991b1b');
+      grad.addColorStop(1, colors.isDark ? '#ad2633' : '#dc3545');
+      ctx.fillStyle = grad;
+      drawRoundedRect(ctx, x, y, cardW, cardH, 20);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = colors.card;
+      drawRoundedRect(ctx, x, y, cardW, cardH, 20);
+      ctx.fill();
+      ctx.strokeStyle = colors.border;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = item.accent ? 'rgba(255,255,255,0.85)' : colors.muted;
+    ctx.font = '600 22px system-ui, -apple-system, sans-serif';
+    ctx.fillText(item.label, x + 26, y + 48);
+
+    ctx.fillStyle = item.accent ? '#ffffff' : colors.text;
+    ctx.font = '800 48px system-ui, -apple-system, sans-serif';
+    ctx.fillText(item.value, x + 26, y + 124);
+    if (item.unit) {
+      const vw = ctx.measureText(item.value).width;
+      ctx.fillStyle = item.accent ? 'rgba(255,255,255,0.86)' : colors.muted;
+      ctx.font = '600 24px system-ui, -apple-system, sans-serif';
+      ctx.fillText(item.unit, x + 36 + vw, y + 122);
+    }
+  });
+
+  ctx.fillStyle = colors.muted;
+  ctx.font = '500 18px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`${title || 'Walk'} • ${distanceText} ${distanceUnit} • ${stepsText} steps`, W / 2, H - 24);
+
+  return canvas.toDataURL('image/jpeg', 0.95);
+}
+
+export async function shareWalkRouteCard({
+  slug,
+  title,
+  dateLabel,
+  distanceText,
+  distanceUnit,
+  stepsText,
+  durationText,
+  paceText,
+  paceUnit,
+  routeSvgMarkup,
+  nativeBridge,
+}) {
+  const caption = `${title || 'Walk'}: ${distanceText} ${distanceUnit} (${stepsText} steps) in ${durationText}`;
+  const dataUrl = await renderWalkShareCardJpeg({
+    title,
+    dateLabel,
+    distanceText,
+    distanceUnit,
+    stepsText,
+    durationText,
+    paceText,
+    paceUnit,
+    routeSvgMarkup,
+  });
+
+  if (nativeBridge?.isNativeAndroid?.()) {
+    const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+    await nativeBridge.shareNativeScreenshot(base64, caption);
+    return { method: 'native', caption };
+  }
+
+  const filename = `walk-${slug || 'route'}.jpg`;
+  const blob = dataUrlToBlob(dataUrl);
+
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof File === 'function') {
+    const file = new File([blob], filename, { type: 'image/jpeg' });
+    if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], text: caption, title: title || 'Walk Route' });
+        return { method: 'web-share', filename, caption };
+      } catch (err) {
+        if (err?.name === 'AbortError') return { method: 'cancelled', filename, caption };
+      }
+    }
+  }
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return { method: 'download', filename, caption };
+}

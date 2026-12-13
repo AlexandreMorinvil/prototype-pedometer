@@ -8,13 +8,21 @@ import {
   DISTANCE_UNITS,
 } from '../shared/pedometer-settings.js';
 import {
+  computeCaloriesKcal,
+  computeDistance,
+  computeSpeed,
   formatDecimal,
+  formatDurationHMS,
   formatInteger,
 } from '../shared/pedometer-metrics.js';
 import {
   METRIC_INDEX,
   fromDateKey,
 } from '../shared/pedometer-calendar.js';
+import {
+  aggregateMinuteBins,
+  formatMinuteOfDay,
+} from '../shared/pedometer-precision.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const DAY_X_TICKS = Object.freeze([0, 6, 12, 18, 24]);
@@ -548,6 +556,7 @@ export function renderDayCumulativeChart(container, {
   return geom;
 }
 
+
 export function renderBarChart(container, {
   bars = [],
   metricMeta,
@@ -640,6 +649,353 @@ export function renderBarChart(container, {
         onSelect(geom.selectedIndex === bar.index ? null : bar.index);
       });
     }
+  }
+
+  renderTooltipSvg(svg, geom.tooltip);
+  return geom;
+}
+
+/**
+ * Computes value & formatted string for a single precision bin (15m or 1m)
+ * across any of the 5 pedometer metrics.
+ */
+function evaluatePrecisionBinMetric(bin, metricIndex, profile, distanceUnit) {
+  const steps = Number(bin.steps) || 0;
+  const durMs = Number(bin.activeDurationMs) || 0;
+  switch (Number(metricIndex)) {
+    case METRIC_INDEX.CALORIES: {
+      const kcal = profile ? computeCaloriesKcal(steps, durMs, profile) : 0;
+      return { value: kcal, formatted: formatDecimal(kcal, 1) };
+    }
+    case METRIC_INDEX.DURATION: {
+      const mins = durMs / 60_000;
+      return { value: mins, formatted: formatDurationHMS(durMs) };
+    }
+    case METRIC_INDEX.DISTANCE: {
+      const d = profile ? computeDistance(steps, profile, distanceUnit) : { rawValue: 0, formatted: '0.00' };
+      return { value: d.rawValue, formatted: d.formatted };
+    }
+    case METRIC_INDEX.SPEED: {
+      const sp = profile ? computeSpeed(steps, durMs, profile, distanceUnit) : { rawValue: 0, formatted: '0.0' };
+      return { value: sp.rawValue, formatted: sp.formatted };
+    }
+    case METRIC_INDEX.STEPS:
+    default:
+      return { value: steps, formatted: formatInteger(steps) };
+  }
+}
+
+/**
+ * Pure geometry builder for high-resolution Day precision charts (`binSizeMin`: 15 or 1).
+ * Renders 96 bars for 15-minute resolution or 1440 slim sparkline bars for 1-minute resolution,
+ * with future-time masking, edge-clamped tooltips, and manually-edited hour bands.
+ */
+export function preparePrecisionChartGeometry({
+  buckets = [],
+  binSizeMin = 15,
+  profile = null,
+  metricIndex = METRIC_INDEX.STEPS,
+  distanceUnit = DISTANCE_UNITS.KILOMETER,
+  metricMeta = null,
+  maxMinute = 1440,
+  manuallyAdjustedHours = null,
+  width = 640,
+  height = 230,
+  selectedIndex = null,
+} = {}) {
+  const safeBinSize = Number(binSizeMin) === 1 ? 1 : 15;
+  const safeWidth = Math.max(280, Math.round(Number(width) || 640));
+  const safeHeight = Math.max(180, Math.round(Number(height) || 230));
+  const meta = metricMeta || getMetricMeta(metricIndex, distanceUnit);
+  const pad = { l: 50, r: 16, t: 48, b: 30 };
+  const plotW = Math.max(100, safeWidth - pad.l - pad.r);
+  const plotH = Math.max(80, safeHeight - pad.t - pad.b);
+  const baselineY = pad.t + plotH;
+
+  const rawBins = aggregateMinuteBins(buckets, safeBinSize, { cumulative: false });
+  const n = rawBins.length; // 96 for 15m, 1440 for 1m
+  const safeMaxMin = Math.max(0, Math.min(1440, Number(maxMinute) ?? 1440));
+  const editedSet = manuallyAdjustedHours instanceof Set
+    ? manuallyAdjustedHours
+    : new Set(Array.isArray(manuallyAdjustedHours) ? manuallyAdjustedHours : []);
+
+  const evaluated = rawBins.map((b) => {
+    const isFuture = b.startMinute >= safeMaxMin && b.steps === 0;
+    const m = evaluatePrecisionBinMetric(b, metricIndex, profile, distanceUnit);
+    const hour = Math.floor(b.startMinute / 60);
+    return {
+      ...b,
+      hour,
+      value: m.value,
+      formatted: m.formatted,
+      isFuture,
+      isManuallyAdjusted: editedSet.has(hour),
+      selectable: !isFuture,
+    };
+  });
+
+  const maxVal = evaluated.reduce((acc, b) => Math.max(acc, b.isFuture ? 0 : b.value), 0);
+  const defaultMax = meta.index === METRIC_INDEX.STEPS
+    ? (safeBinSize === 1 ? 100 : 500)
+    : 10;
+  const scale = niceYAxis(maxVal > 0 ? maxVal : defaultMax, 4);
+  const yAt = (val) => pad.t + (1 - Math.max(0, Math.min(scale.yMax, val)) / scale.yMax) * plotH;
+
+  const slotW = plotW / n;
+  const barGap = safeBinSize === 1 ? 0 : Math.min(2, slotW * 0.18);
+  const barWidth = Math.max(0.8, slotW - barGap);
+
+  const mappedBins = evaluated.map((b, idx) => {
+    const x = pad.l + idx * slotW + barGap / 2;
+    const y = yAt(b.value);
+    const h = b.value > 0 ? Math.max(2, baselineY - y) : 0;
+    const rangeLabel = safeBinSize === 1
+      ? formatMinuteOfDay(b.startMinute)
+      : `${formatMinuteOfDay(b.startMinute)}–${formatMinuteOfDay(b.endMinute)}`;
+    return {
+      index: idx,
+      startMinute: b.startMinute,
+      endMinute: b.endMinute,
+      hour: b.hour,
+      steps: b.steps,
+      activeDurationMs: b.activeDurationMs,
+      value: b.value,
+      formatted: b.formatted,
+      isFuture: b.isFuture,
+      isManuallyAdjusted: b.isManuallyAdjusted,
+      selectable: b.selectable,
+      x,
+      centerX: pad.l + (idx + 0.5) * slotW,
+      y: baselineY - h,
+      width: barWidth,
+      height: h,
+      tooltipTitle: rangeLabel,
+    };
+  });
+
+  const xTicks = DAY_X_TICKS.map((h) => ({
+    hour: h,
+    x: pad.l + (h / 24) * plotW,
+    label: `${String(h).padStart(2, '0')}:00`,
+  }));
+
+  const yTicks = scale.ticks.map((v) => ({
+    value: v,
+    y: yAt(v),
+    label: meta.formatAxis(v),
+  }));
+
+  // Edited hour highlight bands
+  const editedBands = [];
+  for (const hr of editedSet) {
+    if (Number.isInteger(hr) && hr >= 0 && hr < 24) {
+      editedBands.push({
+        hour: hr,
+        x: pad.l + (hr / 24) * plotW,
+        width: plotW / 24,
+      });
+    }
+  }
+
+  let tooltip = null;
+  if (
+    selectedIndex != null
+    && Number.isInteger(selectedIndex)
+    && selectedIndex >= 0
+    && selectedIndex < mappedBins.length
+    && mappedBins[selectedIndex].selectable
+  ) {
+    const sel = mappedBins[selectedIndex];
+    tooltip = clampTooltip({
+      anchorX: sel.centerX,
+      anchorY: sel.height > 0 ? sel.y : baselineY - 12,
+      titleText: sel.tooltipTitle + (sel.isManuallyAdjusted ? ' • Edited' : ''),
+      valueText: meta.formatTooltip(sel),
+      plotLeft: pad.l,
+      plotRight: safeWidth - pad.r,
+      plotTop: pad.t,
+    });
+  }
+
+  return {
+    mode: safeBinSize === 1 ? 'day-1m' : 'day-15m',
+    binSizeMin: safeBinSize,
+    width: safeWidth,
+    height: safeHeight,
+    pad,
+    plotW,
+    plotH,
+    baselineY,
+    slotW,
+    barWidth,
+    metricMeta: meta,
+    yScale: scale,
+    yTicks,
+    xTicks,
+    editedBands,
+    bins: mappedBins,
+    activeBinCount: mappedBins.filter((b) => b.value > 0).length,
+    selectedIndex: tooltip ? selectedIndex : null,
+    tooltip,
+  };
+}
+
+export function renderDayPrecisionChart(container, {
+  buckets = [],
+  binSizeMin = 15,
+  profile = null,
+  metricMeta = null,
+  metricIndex = METRIC_INDEX.STEPS,
+  distanceUnit = DISTANCE_UNITS.KILOMETER,
+  maxMinute = 1440,
+  manuallyAdjustedHours = null,
+  selectedIndex = null,
+  onSelect = null,
+  height = 230,
+} = {}) {
+  if (!container) return null;
+  container.innerHTML = '';
+  const width = Math.max(300, Math.round(container.clientWidth || 640));
+  const geom = preparePrecisionChartGeometry({
+    buckets,
+    binSizeMin,
+    profile,
+    metricMeta,
+    metricIndex,
+    distanceUnit,
+    maxMinute,
+    manuallyAdjustedHours,
+    width,
+    height,
+    selectedIndex,
+  });
+
+  const svg = svgEl('svg', {
+    viewBox: `0 0 ${geom.width} ${geom.height}`,
+    width: '100%',
+    height: geom.height,
+    class: 'ped-chart-svg',
+    role: 'img',
+    'aria-label': `Daily ${geom.binSizeMin}-minute ${geom.metricMeta.label} chart`,
+  }, container);
+
+  // Subtle shaded vertical bands for manually edited hours
+  for (const band of geom.editedBands) {
+    svgEl('rect', {
+      x: band.x.toFixed(1),
+      y: geom.pad.t,
+      width: band.width.toFixed(1),
+      height: geom.plotH,
+      class: 'ped-chart-edited-band',
+    }, svg);
+  }
+
+  // Horizontal gridlines & Y-axis labels
+  for (const tick of geom.yTicks) {
+    svgEl('line', {
+      x1: geom.pad.l,
+      x2: geom.width - geom.pad.r,
+      y1: tick.y.toFixed(1),
+      y2: tick.y.toFixed(1),
+      class: tick.value === 0 ? 'ped-chart-axis-line' : 'ped-chart-grid',
+    }, svg);
+    const lbl = svgEl('text', {
+      x: geom.pad.l - 8,
+      y: (tick.y + 4).toFixed(1),
+      'text-anchor': 'end',
+      class: 'ped-chart-axis-text',
+    }, svg);
+    lbl.textContent = tick.label;
+  }
+
+  // Vertical gridlines & X-axis labels at 0, 6, 12, 18, 24
+  for (const tick of geom.xTicks) {
+    svgEl('line', {
+      x1: tick.x.toFixed(1),
+      x2: tick.x.toFixed(1),
+      y1: geom.pad.t,
+      y2: geom.baselineY,
+      class: 'ped-chart-grid',
+      opacity: '0.55',
+    }, svg);
+    const anchor = tick.hour === 0 ? 'start' : tick.hour === 24 ? 'end' : 'middle';
+    const lbl = svgEl('text', {
+      x: tick.x.toFixed(1),
+      y: geom.height - 8,
+      'text-anchor': anchor,
+      class: 'ped-chart-axis-text',
+    }, svg);
+    lbl.textContent = tick.label;
+  }
+
+  // Draw bars (for 1m mode, only emit SVG rects for non-zero bins + selected bin to stay blazingly fast)
+  const rx = geom.binSizeMin === 1 ? 0.5 : Math.min(3, geom.barWidth * 0.25);
+  for (const bin of geom.bins) {
+    const isSelected = bin.index === geom.selectedIndex;
+    if (geom.binSizeMin === 1 && bin.height <= 0 && !isSelected) continue;
+    const barH = bin.height > 0 ? bin.height : (isSelected ? 4 : (bin.isFuture ? 0 : 1));
+    if (barH <= 0) continue;
+    svgEl('rect', {
+      x: bin.x.toFixed(2),
+      y: (geom.baselineY - barH).toFixed(2),
+      width: Math.max(geom.binSizeMin === 1 ? 1.4 : 1.5, bin.width).toFixed(2),
+      height: barH.toFixed(2),
+      rx: rx.toFixed(1),
+      class: `ped-chart-bar${isSelected ? ' is-selected' : ''}${bin.isFuture ? ' is-future' : ''}`,
+      'data-index': bin.index,
+    }, svg);
+  }
+
+  if (geom.selectedIndex != null) {
+    const sel = geom.bins[geom.selectedIndex];
+    svgEl('line', {
+      x1: sel.centerX.toFixed(1),
+      x2: sel.centerX.toFixed(1),
+      y1: geom.pad.t,
+      y2: geom.baselineY,
+      class: 'ped-chart-guide',
+    }, svg);
+  }
+
+  // Pointer overlay for crisp tap/click inspection (works cleanly for both 96 and 1440 bins)
+  const overlay = svgEl('rect', {
+    x: geom.pad.l,
+    y: geom.pad.t,
+    width: geom.plotW,
+    height: geom.plotH,
+    class: 'ped-chart-hit',
+  }, svg);
+
+  if (typeof onSelect === 'function') {
+    overlay.addEventListener('click', (ev) => {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((ev.clientX - rect.left) / rect.width) * geom.width;
+      const rel = Math.max(0, Math.min(geom.plotW - 0.01, svgX - geom.pad.l));
+      let idx = Math.floor(rel / geom.slotW);
+      idx = Math.max(0, Math.min(geom.bins.length - 1, idx));
+
+      // In 1-minute mode, snap to nearest active minute within ±4 minutes if user tapped near a spike
+      if (geom.binSizeMin === 1 && geom.bins[idx].value === 0) {
+        let bestIdx = idx;
+        let bestDist = 5;
+        for (let d = 1; d <= 4; d += 1) {
+          if (idx - d >= 0 && geom.bins[idx - d].value > 0 && d < bestDist) {
+            bestIdx = idx - d;
+            bestDist = d;
+          }
+          if (idx + d < geom.bins.length && geom.bins[idx + d].value > 0 && d < bestDist) {
+            bestIdx = idx + d;
+            bestDist = d;
+          }
+        }
+        idx = bestIdx;
+      }
+
+      if (geom.bins[idx]?.selectable) {
+        onSelect(geom.selectedIndex === idx ? null : idx);
+      }
+    });
   }
 
   renderTooltipSvg(svg, geom.tooltip);

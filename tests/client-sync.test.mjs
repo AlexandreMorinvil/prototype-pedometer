@@ -498,4 +498,142 @@ describe('Client IndexedDB Memory Fallback & Sync Engine', () => {
       await app.close();
     }
   });
+
+  it('supports IndexedDB v2 minuteBuckets, walkSessions, LRU-capped walkTracks, and lazy-load delta sync', async () => {
+    const db = await openLocalDb({ memoryOnly: true, maxCachedTracks: 2 });
+    assert.equal(db.dbVersion, 2);
+
+    await db.putMinuteBuckets('2026-12-13', [[480, 110, 58_000], [481, 105, 57_000]]);
+    await db.putWalkTrack({ sessionId: 'w-1', startedAt: '2026-12-13T08:00:00.000Z', points: [{ lat: 37.77, lon: -122.46, tsMs: 1000, cumSteps: 0 }] });
+    await new Promise((r) => setTimeout(r, 5));
+    await db.putWalkTrack({ sessionId: 'w-2', startedAt: '2026-12-13T09:00:00.000Z', points: [{ lat: 37.78, lon: -122.45, tsMs: 2000, cumSteps: 0 }] });
+    await new Promise((r) => setTimeout(r, 5));
+    // Touch w-1 so w-2 becomes LRU, then insert w-3 -> w-2 evicted
+    assert.ok(await db.getWalkTrack('w-1'));
+    await new Promise((r) => setTimeout(r, 5));
+    await db.putWalkTrack({ sessionId: 'w-3', startedAt: '2026-12-13T10:00:00.000Z', points: [{ lat: 37.79, lon: -122.44, tsMs: 3000, cumSteps: 0 }] });
+
+    assert.ok(await db.getWalkTrack('w-1'));
+    assert.equal(await db.getWalkTrack('w-2'), null);
+    assert.ok(await db.getWalkTrack('w-3'));
+
+    // loadSnapshot must NOT eagerly load minuteBuckets or walkTracks into RAM
+    const snap = await db.loadSnapshot();
+    assert.equal('minuteBuckets' in snap, false);
+    assert.equal('walkTracks' in snap, false);
+    assert.deepEqual(snap.walkSessions, {});
+
+    // Bidirectional multi-client sync for minuteBuckets + walk.upsert / walk.patchMeta / walk.delete + lazy load
+    const { app, baseUrl } = await startTestServer();
+    const clientA = createSyncStore({
+      memoryOnly: true,
+      enableSse: false,
+      config: { serverUrl: baseUrl, clientId: 'phone-a', isNative: false },
+    });
+    const clientB = createSyncStore({
+      memoryOnly: true,
+      enableSse: false,
+      config: { serverUrl: baseUrl, clientId: 'desktop-b', isNative: false },
+    });
+
+    try {
+      await clientA.init();
+      await clientB.init();
+
+      let remoteDetailsB = null;
+      clientB.onRemoteChange((_doc, details) => { remoteDetailsB = details; });
+
+      const startMs = Date.parse('2026-12-13T08:10:00.000Z');
+      const walkPoints = [
+        { tsMs: startMs, lat: 37.7726, lon: -122.4602, altM: 72, accuracyM: 6, cumSteps: 0 },
+        { tsMs: startMs + 60_000, lat: 37.7735, lon: -122.4590, altM: 74, accuracyM: 5, cumSteps: 112 },
+        { tsMs: startMs + 120_000, lat: 37.7742, lon: -122.4578, altM: 76, accuracyM: 5.5, cumSteps: 224 },
+      ];
+
+      await clientA.commitMinuteBuckets('2026-12-13', [[490, 112, 60_000], [491, 112, 60_000]], { immediateSync: false });
+      await clientA.commitWalkSession({
+        id: 'walk-test-1',
+        dateKey: '2026-12-13',
+        startedAt: '2026-12-13T08:10:00.000Z',
+        endedAt: '2026-12-13T08:12:00.000Z',
+        meta: { title: 'Park Loop', steps: 224, activeDurationMs: 120_000, gpsDistanceM: 280, polyline: 'abc' },
+      }, walkPoints, { immediateSync: false });
+
+      assert.equal(clientA.doc.walkSessions['walk-test-1'].meta.title, 'Park Loop');
+      assert.equal(await clientA.syncNow(), true);
+
+      // Client B syncs -> gets walkSessions summary + changedMinuteDates (without downloading full track/minutes yet)
+      assert.equal(await clientB.syncNow(), true);
+      assert.equal(clientB.doc.walkSessions['walk-test-1'].meta.title, 'Park Loop');
+      assert.ok(remoteDetailsB.changedMinuteDates.includes('2026-12-13'));
+      assert.ok(clientB.getStaleMinuteDates().includes('2026-12-13'));
+
+      // Lazy-fetch day precision on Client B -> fetches from server and caches
+      const precB = await clientB.loadDayPrecision('2026-12-13');
+      assert.equal(precB.source, 'server');
+      assert.deepEqual(precB.buckets, [[490, 112, 60_000], [491, 112, 60_000]]);
+      assert.equal(clientB.getStaleMinuteDates().includes('2026-12-13'), false);
+
+      // Second read hits local cache without hitting server
+      const precCached = await clientB.loadDayPrecision('2026-12-13');
+      assert.equal(precCached.source, 'cache');
+
+      // Lazy-fetch full GPS track on Client B
+      const trackB = await clientB.loadWalkTrack('walk-test-1');
+      assert.equal(trackB.source, 'server');
+      assert.equal(trackB.points.length, 3);
+      assert.equal(trackB.points[2].cumSteps, 224);
+
+      // Patch walk metadata on Client B -> syncs back to Client A
+      await clientB.patchWalkMeta('walk-test-1', { title: 'Morning Park Loop', notes: 'Sunny' }, { immediateSync: false });
+      assert.equal(clientB.doc.walkSessions['walk-test-1'].meta.title, 'Morning Park Loop');
+      await clientB.syncNow();
+      await clientA.syncNow();
+      assert.equal(clientA.doc.walkSessions['walk-test-1'].meta.title, 'Morning Park Loop');
+      assert.equal(clientA.doc.walkSessions['walk-test-1'].meta.notes, 'Sunny');
+
+      // Delete walk on Client A -> tombstone propagates to Client B
+      await clientA.deleteWalkSession('walk-test-1', { immediateSync: false });
+      assert.equal(clientA.doc.walkSessions['walk-test-1'], undefined);
+      await clientA.syncNow();
+      await clientB.syncNow();
+      assert.equal(clientB.doc.walkSessions['walk-test-1'], undefined);
+    } finally {
+      clientA.destroy();
+      clientB.destroy();
+      await app.close();
+    }
+  });
+
+  it('exercises Browser GPS Walk Simulator with pause/resume segmentBreak and sparse minute dual-write', async () => {
+    const bridge = createNativeBridge();
+    bridge.setSimulatorWalking(false);
+
+    const startRes = await bridge.startWalkSession({ title: 'Sim Park Walk' });
+    assert.equal(startRes.started, true);
+    assert.ok(startRes.sessionId);
+
+    bridge.simulatorAdvanceWalkSeconds(8);
+    await bridge.pauseWalkSession();
+    const paused = await bridge.getActiveWalkSession();
+    assert.equal(paused.active, true);
+    assert.equal(paused.session.status, 'paused');
+
+    await bridge.resumeWalkSession({ sessionId: startRes.sessionId });
+    bridge.simulatorAdvanceWalkSeconds(8);
+
+    const stopRes = await bridge.stopWalkSession({ title: 'Finished Sim Walk', notes: 'Great loop' });
+    assert.equal(stopRes.ok, true);
+    assert.equal(stopRes.discarded, false);
+    assert.equal(stopRes.session.meta.title, 'Finished Sim Walk');
+    assert.ok(stopRes.session.meta.steps > 10);
+    assert.ok(stopRes.session.meta.gpsDistanceM > 10);
+    assert.ok(stopRes.session.meta.polyline.length > 0);
+    assert.ok(stopRes.points.some((p) => p.segmentBreak === true));
+
+    // Passive daily step accumulator & sparse minute buckets received the walk steps cleanly
+    const dayMin = await bridge.getDayMinuteBuckets(stopRes.session.dateKey);
+    const totalMinSteps = dayMin.buckets.reduce((acc, [, s]) => acc + s, 0);
+    assert.equal(totalMinSteps, stopRes.session.meta.steps);
+  });
 });

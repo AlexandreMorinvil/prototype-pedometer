@@ -120,6 +120,69 @@ export function importCsv(csvText, overrideConfig = null) {
   });
 }
 
+export function getPrecisionDay(dateKey, overrideConfig = null) {
+  return apiRequest(`/api/v1/precision/${encodeURIComponent(dateKey)}`, {
+    config: overrideConfig,
+  });
+}
+
+export function putPrecisionDay(dateKey, buckets, { merge = true, clientUpdatedAt, config = null } = {}) {
+  return apiRequest(`/api/v1/precision/${encodeURIComponent(dateKey)}`, {
+    method: 'PUT',
+    body: { buckets, merge, ...(clientUpdatedAt ? { clientUpdatedAt } : {}) },
+    config,
+  });
+}
+
+export function getWalks({ sinceRev, from, to, includeDeleted, config = null } = {}) {
+  const qs = new URLSearchParams();
+  if (sinceRev != null) qs.set('sinceRev', String(sinceRev));
+  if (from) qs.set('from', from);
+  if (to) qs.set('to', to);
+  if (includeDeleted) qs.set('includeDeleted', 'true');
+  const query = qs.toString();
+  return apiRequest(`/api/v1/walks${query ? `?${query}` : ''}`, { config });
+}
+
+export function getWalk(walkId, overrideConfig = null) {
+  return apiRequest(`/api/v1/walks/${encodeURIComponent(walkId)}`, { config: overrideConfig });
+}
+
+export function getWalkTrack(walkId, overrideConfig = null) {
+  return apiRequest(`/api/v1/walks/${encodeURIComponent(walkId)}/track`, { config: overrideConfig });
+}
+
+export function getWalkGpx(walkId, overrideConfig = null) {
+  return apiRequest(`/api/v1/walks/${encodeURIComponent(walkId)}.gpx`, {
+    responseType: 'text',
+    config: overrideConfig,
+  });
+}
+
+export function postWalk(payload, overrideConfig = null) {
+  return apiRequest('/api/v1/walks', {
+    method: 'POST',
+    body: payload,
+    config: overrideConfig,
+  });
+}
+
+export function patchWalkMeta(walkId, patch, overrideConfig = null) {
+  return apiRequest(`/api/v1/walks/${encodeURIComponent(walkId)}`, {
+    method: 'PATCH',
+    body: patch,
+    config: overrideConfig,
+  });
+}
+
+export function deleteWalk(walkId, { clientUpdatedAt, config = null } = {}) {
+  const qs = clientUpdatedAt ? `?clientUpdatedAt=${encodeURIComponent(clientUpdatedAt)}` : '';
+  return apiRequest(`/api/v1/walks/${encodeURIComponent(walkId)}${qs}`, {
+    method: 'DELETE',
+    config,
+  });
+}
+
 /**
  * Opens an authenticated Server-Sent Events stream using fetch() + ReadableStream
  * so Authorization: Bearer headers work cleanly in browsers and Capacitor WebView.

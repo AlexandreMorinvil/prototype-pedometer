@@ -5,6 +5,7 @@
 import {
   DISTANCE_UNITS,
   FIRST_DAY_OF_WEEK,
+  MAP_TILE_PROVIDERS,
   SEX,
   SLEEP_MAX_INTERVALS,
   STEP_LENGTH_UNITS,
@@ -14,6 +15,7 @@ import {
 } from '../shared/pedometer-settings.js';
 import {
   computeSummaryMetrics,
+  formatDurationHMS,
   formatInteger,
 } from '../shared/pedometer-metrics.js';
 import {
@@ -33,16 +35,37 @@ import {
   weekRangeForDate,
 } from '../shared/pedometer-calendar.js';
 import {
+  extractWalkingBouts,
+  reconcileHourlyWithMinutes,
+} from '../shared/pedometer-precision.js';
+import {
   applyRemoteEntryChangesToNative,
   createLiveStepSyncThrottler,
+  createMinuteBucketsSyncThrottler,
   createSyncStore,
   reconcileNativeHistory,
 } from './sync.js';
-import { nativeBridge } from './native-bridge.js';
-import { getMetricMeta, renderBarChart, renderDayCumulativeChart } from './charts.js';
+import { nativeBridge, synthesizeMinuteBucketsFromHourly } from './native-bridge.js';
+import {
+  getMetricMeta,
+  renderBarChart,
+  renderDayCumulativeChart,
+  renderDayPrecisionChart,
+} from './charts.js';
+import { createWalkMapController } from './walk-map.js';
+import {
+  buildActiveWalkHudHtml,
+  buildDayActivityStripHtml,
+  buildRecoveryBannerHtml,
+  buildWalksTabHtml,
+  formatWalkDistance,
+  patchActiveWalkHudDom,
+  renderWalkDetailView,
+} from './walk-recorder.js';
 import { shareSummarySnapshot } from './share.js';
 
 const viewEl = document.getElementById('view');
+const walkHudRoot = document.getElementById('walk-hud-root');
 const modalRoot = document.getElementById('modal-root');
 const toastsEl = document.getElementById('toasts');
 const syncPillEl = document.getElementById('sync-pill');
@@ -53,11 +76,19 @@ const overflowMenuEl = document.getElementById('overflow-menu');
 const syncStore = createSyncStore();
 
 const state = {
-  route: 'day', // day | week | month | settings
+  route: 'day', // day | week | month | walks | walk-detail | settings
+  activeWalkId: null,
   lastMainTab: 'day',
   anchorDateKey: todayKey(),
+  dayGranularity: '1h', // 1h | 15m | 1m
+  dayPrecision: { dateKey: null, buckets: [], loading: false },
   selectedMetric: METRIC_INDEX.STEPS,
   selectedChartIndex: null,
+  activeWalk: null, // live recording or paused walk state
+  recoveredWalk: null, // interrupted walk needing recovery banner
+  hudExpanded: true,
+  preferSvgMap: false,
+  walkTrackCache: new Map(), // sessionId -> points[] in current session view
   capabilities: {
     hasHardwareStepCounter: true,
     hasStepDetector: true,
@@ -75,9 +106,14 @@ const state = {
     notificationsGranted: true,
     exactAlarmsGranted: true,
     batteryOptimizationIgnored: true,
+    locationFineGranted: true,
+    locationCoarseGranted: true,
+    gpsProviderEnabled: true,
     apiLevel: 35,
     activityRecognition: 'granted',
     notifications: 'granted',
+    locationFine: 'granted',
+    locationCoarse: 'granted',
     canScheduleExactAlarms: true,
     ignoringBatteryOptimizations: true,
   },
@@ -109,8 +145,20 @@ const liveStepThrottler = createLiveStepSyncThrottler({
   },
 });
 
+const minuteBucketsThrottler = createMinuteBucketsSyncThrottler({
+  intervalMs: 120_000,
+  async onCommit(dateKey, buckets) {
+    await syncStore.commitMinuteBuckets(dateKey, buckets, { merge: true });
+  },
+});
+
 let nativeReconcilePromise = null;
 let chartResizeObserver = null;
+let hudMapController = null;
+let detailMapController = null;
+let hudUiTimer = null;
+let precisionLoadToken = 0;
+let walkTrackLoadToken = 0;
 
 // --- Utilities ---
 
@@ -173,6 +221,62 @@ function applyTheme(theme) {
   }
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) metaTheme.setAttribute('content', normalized === 'dark' ? '#1b1722' : '#c82333');
+  const provider = getNormalizedSettings().pedometerDisplay.mapTileProvider;
+  hudMapController?.setTheme(normalized, provider);
+  detailMapController?.setTheme(normalized, provider);
+}
+
+function getAllWalkSessionsList() {
+  return Object.values(syncStore.doc.walkSessions || {}).filter((w) => w && !w.deletedAt);
+}
+
+function getWalksForDate(dateKey) {
+  return getAllWalkSessionsList()
+    .filter((w) => w.dateKey === dateKey)
+    .sort((a, b) => String(b.startedAt || '').localeCompare(String(a.startedAt || '')));
+}
+
+async function ensureDayPrecisionLoaded(dateKey, { forceRefresh = false } = {}) {
+  if (!dateKey) return;
+  const token = ++precisionLoadToken;
+  state.dayPrecision.loading = true;
+  try {
+    const res = await syncStore.loadDayPrecision(dateKey, { nativeBridge, forceRefresh });
+    if (token !== precisionLoadToken) return;
+    state.dayPrecision = {
+      dateKey,
+      buckets: Array.isArray(res?.buckets) ? res.buckets : [],
+      loading: false,
+    };
+    if (state.route === 'day' && state.anchorDateKey === dateKey && !state.editModal) {
+      render();
+    }
+  } catch {
+    if (token === precisionLoadToken) {
+      state.dayPrecision = { dateKey, buckets: [], loading: false };
+    }
+  }
+}
+
+async function syncTodayMinuteBucketsNow({ immediate = false } = {}) {
+  const today = getToday();
+  if (typeof nativeBridge.getDayMinuteBuckets !== 'function') return;
+  try {
+    const res = await nativeBridge.getDayMinuteBuckets(today);
+    const buckets = Array.isArray(res?.buckets) ? res.buckets : [];
+    if (state.dayPrecision.dateKey === today) {
+      state.dayPrecision = { dateKey: today, buckets, loading: false };
+    }
+    if (buckets.length > 0) {
+      if (immediate) {
+        await syncStore.commitMinuteBuckets(today, buckets, { merge: true });
+      } else {
+        minuteBucketsThrottler.record(today, buckets);
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
 }
 
 function downloadTextFile(filename, content, mime = 'text/plain;charset=utf-8') {
@@ -354,7 +458,10 @@ function computeViewData(settings, period) {
 // --- Live Step Persistence & Native Reconciliation ---
 
 function flushLiveStepsNow() {
-  return liveStepThrottler.flush();
+  return Promise.all([
+    liveStepThrottler.flush(),
+    minuteBucketsThrottler.flush(),
+  ]);
 }
 
 function scheduleLiveStepCommit(dateKey, entry) {
@@ -390,6 +497,24 @@ async function reconcileNativeWithStore() {
 
       const todayEntry = getDayEntry(today);
       liveStepThrottler.seed(today, todayEntry.steps);
+
+      // Reconcile native SQLite walk sessions into IndexedDB / server outbox
+      if (typeof nativeBridge.getWalkSessions === 'function') {
+        const nativeWalkRes = await nativeBridge.getWalkSessions();
+        const nativeWalks = Array.isArray(nativeWalkRes?.sessions) ? nativeWalkRes.sessions : [];
+        const knownWalks = syncStore.doc.walkSessions || {};
+        for (const w of nativeWalks) {
+          if (!w?.id || w.deletedAt || w.status !== 'completed') continue;
+          if (!knownWalks[w.id]) {
+            const tr = await nativeBridge.getWalkTrack(w.id).catch(() => null);
+            const pts = Array.isArray(tr?.compactTrack) && tr.compactTrack.length > 0
+              ? tr.compactTrack
+              : (Array.isArray(tr?.points) ? tr.points : []);
+            await syncStore.commitWalkSession(w, pts, { immediateSync: false });
+          }
+        }
+        await syncStore.syncNow();
+      }
     } catch {
       // Non-fatal: keep UI responsive even if a native bridge call transiently fails
     } finally {
@@ -498,14 +623,555 @@ function openPermissionRequiredModal() {
   });
 }
 
-// --- Main View Renderer (Day / Week / Month) ---
+// --- Explicit GPS Walk Recording, HUD & Modals ---
+
+function destroyHudMap() {
+  if (hudMapController) {
+    hudMapController.destroy();
+    hudMapController = null;
+  }
+  if (hudUiTimer) {
+    clearInterval(hudUiTimer);
+    hudUiTimer = null;
+  }
+}
+
+function destroyDetailMap() {
+  if (detailMapController) {
+    detailMapController.destroy();
+    detailMapController = null;
+  }
+}
+
+function renderWalkHudRoot() {
+  if (!walkHudRoot) return;
+  const settings = getNormalizedSettings();
+  const distanceUnit = settings.pedometerDisplay.distanceUnit;
+  const tileProvider = settings.pedometerDisplay.mapTileProvider;
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+
+  if (state.recoveredWalk && !state.activeWalk) {
+    destroyHudMap();
+    walkHudRoot.innerHTML = buildRecoveryBannerHtml(state.recoveredWalk, distanceUnit);
+    document.getElementById('walk-recover-resume')?.addEventListener('click', async () => {
+      const res = await nativeBridge.resumeWalkSession({ sessionId: state.recoveredWalk.id });
+      if (res?.ok) {
+        const active = await nativeBridge.getActiveWalkSession();
+        state.recoveredWalk = null;
+        state.activeWalk = active?.session || null;
+        if (state.activeWalk) {
+          const tr = await nativeBridge.getWalkTrack(state.activeWalk.sessionId || state.activeWalk.id).catch(() => null);
+          if (tr?.points?.length) state.activeWalk.points = tr.points;
+        }
+        renderWalkHudRoot();
+        render();
+        toast('Resumed walk recording');
+      } else {
+        toast(res?.error || 'Could not resume walk', 'error');
+      }
+    });
+    document.getElementById('walk-recover-finish')?.addEventListener('click', () => {
+      openFinishWalkModal(state.recoveredWalk, { isRecovery: true });
+    });
+    document.getElementById('walk-recover-discard')?.addEventListener('click', async () => {
+      await nativeBridge.stopWalkSession({ discard: true, sessionId: state.recoveredWalk.id });
+      state.recoveredWalk = null;
+      renderWalkHudRoot();
+      render();
+      toast('Discarded unfinished walk');
+    });
+    return;
+  }
+
+  if (!state.activeWalk) {
+    destroyHudMap();
+    walkHudRoot.innerHTML = '';
+    return;
+  }
+
+  destroyHudMap();
+  walkHudRoot.innerHTML = buildActiveWalkHudHtml(state.activeWalk, {
+    distanceUnit,
+    expanded: state.hudExpanded,
+    useSvg: state.preferSvgMap,
+  });
+
+  if (state.hudExpanded) {
+    const mapEl = document.getElementById('walk-hud-map');
+    const pts = Array.isArray(state.activeWalk.points)
+      ? state.activeWalk.points
+      : (state.activeWalk.latestPoint ? [state.activeWalk.latestPoint] : []);
+    hudMapController = createWalkMapController(mapEl, {
+      points: pts,
+      distanceUnit,
+      theme,
+      tileProvider,
+      preferSvg: state.preferSvgMap,
+      liveMode: true,
+      height: 230,
+    });
+  }
+
+  document.getElementById('walk-hud-expand')?.addEventListener('click', () => {
+    state.hudExpanded = !state.hudExpanded;
+    renderWalkHudRoot();
+  });
+
+  document.getElementById('walk-hud-map-mode')?.addEventListener('click', () => {
+    state.preferSvgMap = !state.preferSvgMap;
+    renderWalkHudRoot();
+  });
+
+  document.getElementById('walk-hud-pause')?.addEventListener('click', async () => {
+    await nativeBridge.pauseWalkSession();
+    if (state.activeWalk) state.activeWalk.status = 'paused';
+    renderWalkHudRoot();
+    toast('Walk paused');
+  });
+
+  document.getElementById('walk-hud-resume')?.addEventListener('click', async () => {
+    await nativeBridge.resumeWalkSession({ sessionId: state.activeWalk?.sessionId || state.activeWalk?.id });
+    if (state.activeWalk) state.activeWalk.status = 'recording';
+    renderWalkHudRoot();
+    toast('Walk resumed');
+  });
+
+  document.getElementById('walk-hud-finish')?.addEventListener('click', () => {
+    openFinishWalkModal(state.activeWalk, { isRecovery: false });
+  });
+
+  // Smooth local 1s timer tick between GPS fixes
+  if (state.activeWalk.status === 'recording') {
+    let lastLocalTick = Date.now();
+    hudUiTimer = setInterval(() => {
+      if (!state.activeWalk || state.activeWalk.status !== 'recording') return;
+      const now = Date.now();
+      const dt = Math.max(0, now - lastLocalTick);
+      lastLocalTick = now;
+      state.activeWalk.activeDurationMs = (Number(state.activeWalk.activeDurationMs) || 0) + dt;
+      patchActiveWalkHudDom(state.activeWalk, getNormalizedSettings().pedometerDisplay.distanceUnit);
+    }, 1000);
+  }
+}
+
+async function handleStartWalkClick() {
+  if (state.activeWalk) {
+    toast('A GPS walk is already being recorded');
+    return;
+  }
+
+  state.permissions = await nativeBridge.getPermissionsStatus();
+  if (!state.permissions.locationFineGranted) {
+    openLocationPermissionModal();
+    return;
+  }
+  if (state.permissions.gpsProviderEnabled === false) {
+    openGpsDisabledModal();
+    return;
+  }
+
+  await startWalkSessionNow();
+}
+
+async function startWalkSessionNow() {
+  const res = await nativeBridge.startWalkSession({});
+  if (res?.started === false && res?.needsPermission === 'location') {
+    openLocationPermissionModal();
+    return;
+  }
+  if (res?.ok === false || res?.started === false) {
+    toast(res?.error || 'Could not start GPS walk recording', 'error');
+    return;
+  }
+
+  const active = await nativeBridge.getActiveWalkSession();
+  state.recoveredWalk = null;
+  state.activeWalk = active?.session || res.session || {
+    id: res.sessionId,
+    sessionId: res.sessionId,
+    dateKey: res.dateKey || getToday(),
+    startedAt: new Date(res.startedAtMs || Date.now()).toISOString(),
+    startedAtMs: res.startedAtMs || Date.now(),
+    status: 'recording',
+    title: 'Walk',
+    steps: 0,
+    activeDurationMs: 0,
+    gpsDistanceM: 0,
+    gpsSignalState: 'acquiring',
+    points: [],
+  };
+  state.hudExpanded = true;
+  renderWalkHudRoot();
+  render();
+  toast('GPS walk recording started');
+}
+
+function openLocationPermissionModal() {
+  renderModal(`
+    <div class="modal-backdrop" data-modal-close>
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="loc-perm-title">
+        <div class="modal-head">
+          <h2 id="loc-perm-title">Location Permission for Recorded Walks</h2>
+          <button type="button" class="btn icon" data-modal-close aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <p><strong>GPS is only used while you are actively recording a walk.</strong></p>
+          <p class="muted small">Your 24/7 passive pedometer never uses GPS or background location when idle. Granting "While using the app" location access allows recording your outdoor route map even when your screen is locked in your pocket.</p>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-modal-close>Not Now</button>
+          <button type="button" class="btn primary" id="loc-perm-grant">Allow Location</button>
+        </div>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('loc-perm-grant')?.addEventListener('click', async () => {
+    const req = await nativeBridge.requestLocationPermission();
+    state.permissions = await nativeBridge.getPermissionsStatus();
+    closeModal();
+    if (req?.locationFineGranted || state.permissions.locationFineGranted) {
+      if (state.permissions.gpsProviderEnabled === false) {
+        openGpsDisabledModal();
+      } else {
+        await startWalkSessionNow();
+      }
+    } else {
+      toast('Location permission denied — open Android Settings to enable', 'warn');
+    }
+  });
+}
+
+function openGpsDisabledModal() {
+  renderModal(`
+    <div class="modal-backdrop" data-modal-close>
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="gps-off-title">
+        <div class="modal-head">
+          <h2 id="gps-off-title">Device GPS Is Turned Off</h2>
+          <button type="button" class="btn icon" data-modal-close aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <p>Enable Android Location / GPS so your walk route can be mapped accurately.</p>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-modal-close>Cancel</button>
+          <button type="button" class="btn primary" id="gps-open-settings">Open Location Settings</button>
+        </div>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('gps-open-settings')?.addEventListener('click', async () => {
+    await nativeBridge.openLocationSettings();
+    closeModal();
+  });
+}
+
+function openFinishWalkModal(walkObj, { isRecovery = false } = {}) {
+  if (!walkObj) return;
+  const meta = walkObj.meta || walkObj;
+  const distUnit = getNormalizedSettings().pedometerDisplay.distanceUnit;
+  const dist = formatWalkDistance(meta.gpsDistanceM || 0, distUnit);
+  const steps = formatInteger(meta.steps || 0);
+  const dur = formatDurationHMS(meta.activeDurationMs || 0);
+  const defaultTitle = meta.title || 'Recorded Walk';
+
+  renderModal(`
+    <div class="modal-backdrop" data-modal-close>
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="finish-walk-title">
+        <div class="modal-head">
+          <h2 id="finish-walk-title">Finish Walk</h2>
+          <button type="button" class="btn icon" data-modal-close aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="walk-hud-stats" style="margin-top:0;">
+            <div class="walk-stat-tile">
+              <span class="walk-stat-label">GPS Distance</span>
+              <span class="walk-stat-val mono">${escapeHtml(dist.value)} <small>${escapeHtml(dist.unitLabel)}</small></span>
+            </div>
+            <div class="walk-stat-tile">
+              <span class="walk-stat-label">Walk Steps</span>
+              <span class="walk-stat-val mono">${escapeHtml(steps)}</span>
+            </div>
+            <div class="walk-stat-tile" style="grid-column:span 2;">
+              <span class="walk-stat-label">Active Duration</span>
+              <span class="walk-stat-val mono">${escapeHtml(dur)}</span>
+            </div>
+          </div>
+          <label class="field" style="margin-top:12px;">
+            <span>Walk Title</span>
+            <input type="text" id="finish-walk-name" value="${escapeHtml(defaultTitle)}" maxlength="80" placeholder="Morning Park Walk">
+          </label>
+          <label class="field" style="margin-top:10px;">
+            <span>Notes (optional)</span>
+            <textarea id="finish-walk-notes" class="field-textarea" maxlength="500" placeholder="Weather, route highlights, how it felt…">${escapeHtml(meta.notes || '')}</textarea>
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn danger" id="finish-walk-discard">Discard</button>
+          <div class="row">
+            <button type="button" class="btn" data-modal-close>Keep Recording</button>
+            <button type="button" class="btn primary" id="finish-walk-save">Save Walk</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('finish-walk-discard')?.addEventListener('click', async () => {
+    await nativeBridge.stopWalkSession({
+      discard: true,
+      sessionId: walkObj.sessionId || walkObj.id,
+    });
+    state.activeWalk = null;
+    if (isRecovery) state.recoveredWalk = null;
+    closeModal();
+    renderWalkHudRoot();
+    render();
+    toast('Walk discarded');
+  });
+
+  document.getElementById('finish-walk-save')?.addEventListener('click', async () => {
+    const title = document.getElementById('finish-walk-name')?.value.trim() || defaultTitle;
+    const notes = document.getElementById('finish-walk-notes')?.value.trim() || '';
+    const res = await nativeBridge.stopWalkSession({
+      discard: false,
+      title,
+      notes,
+      sessionId: walkObj.sessionId || walkObj.id,
+    });
+    state.activeWalk = null;
+    if (isRecovery) state.recoveredWalk = null;
+    closeModal();
+    renderWalkHudRoot();
+
+    if (res?.session && !res.discarded) {
+      const trackData = Array.isArray(res.compactTrack) && res.compactTrack.length > 0
+        ? res.compactTrack
+        : (Array.isArray(res.points) ? res.points : []);
+      if (Array.isArray(res.points) && res.points.length > 0) {
+        state.walkTrackCache.set(res.session.id, res.points);
+      }
+      await syncStore.commitWalkSession(res.session, trackData);
+      await syncTodayMinuteBucketsNow({ immediate: true });
+      toast(`Saved "${res.session.meta?.title || title}"`);
+      location.hash = `#/walks/${encodeURIComponent(res.session.id)}`;
+    } else {
+      render();
+    }
+  });
+}
+
+function openEditWalkMetaModal(session) {
+  const meta = session.meta || {};
+  renderModal(`
+    <div class="modal-backdrop" data-modal-close>
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="edit-walk-title">
+        <div class="modal-head">
+          <h2 id="edit-walk-title">Edit Walk Details</h2>
+          <button type="button" class="btn icon" data-modal-close aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <label class="field">
+            <span>Walk Title</span>
+            <input type="text" id="edit-walk-name" value="${escapeHtml(meta.title || '')}" maxlength="80">
+          </label>
+          <label class="field" style="margin-top:10px;">
+            <span>Notes</span>
+            <textarea id="edit-walk-notes" class="field-textarea" maxlength="500">${escapeHtml(meta.notes || '')}</textarea>
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-modal-close>Cancel</button>
+          <button type="button" class="btn primary" id="edit-walk-save">Save Changes</button>
+        </div>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('edit-walk-save')?.addEventListener('click', async () => {
+    const title = document.getElementById('edit-walk-name')?.value.trim() || 'Recorded Walk';
+    const notes = document.getElementById('edit-walk-notes')?.value.trim() || '';
+    await syncStore.patchWalkMeta(session.id, { title, notes });
+    await nativeBridge.updateWalkMeta?.(session.id, { title, notes }).catch(() => {});
+    closeModal();
+    render();
+    toast('Updated walk details');
+  });
+}
+
+function openDeleteWalkConfirmModal(session) {
+  const title = session.meta?.title || 'Recorded Walk';
+  renderModal(`
+    <div class="modal-backdrop" data-modal-close>
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="del-walk-title">
+        <div class="modal-head">
+          <h2 id="del-walk-title">Delete Walk?</h2>
+          <button type="button" class="btn icon" data-modal-close aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <p>Delete <strong>${escapeHtml(title)}</strong> and its GPS route? Your daily passive step counts will not be affected.</p>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-modal-close>Cancel</button>
+          <button type="button" class="btn danger" id="del-walk-confirm">Delete Walk</button>
+        </div>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('del-walk-confirm')?.addEventListener('click', async () => {
+    await syncStore.deleteWalkSession(session.id);
+    await nativeBridge.deleteWalkSession?.(session.id).catch(() => {});
+    state.walkTrackCache.delete(session.id);
+    closeModal();
+    toast('Walk deleted');
+    location.hash = '#/walks';
+  });
+}
+
+// --- Main View Renderer (Day / Week / Month / Walks) ---
+
+function renderTabBarHtml(activeTab) {
+  return `
+    <div class="ped-tabs" role="tablist" aria-label="Navigation">
+      <button type="button" role="tab" class="ped-tab${activeTab === 'day' ? ' active' : ''}" data-tab="day" aria-selected="${activeTab === 'day'}">Day</button>
+      <button type="button" role="tab" class="ped-tab${activeTab === 'week' ? ' active' : ''}" data-tab="week" aria-selected="${activeTab === 'week'}">Week</button>
+      <button type="button" role="tab" class="ped-tab${activeTab === 'month' ? ' active' : ''}" data-tab="month" aria-selected="${activeTab === 'month'}">Month</button>
+      <button type="button" role="tab" class="ped-tab${activeTab === 'walks' ? ' active' : ''}" data-tab="walks" aria-selected="${activeTab === 'walks'}">Walks</button>
+    </div>
+  `;
+}
+
+function bindTabBarEvents() {
+  viewEl.querySelectorAll('.ped-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetTab = btn.dataset.tab;
+      if (targetTab && targetTab !== state.route) {
+        location.hash = `#/${targetTab}`;
+      }
+    });
+  });
+}
+
+function renderWalksView() {
+  destroyDetailMap();
+  if (chartResizeObserver) chartResizeObserver.disconnect();
+  const settings = getNormalizedSettings();
+  const walkSessions = getAllWalkSessionsList();
+
+  viewEl.innerHTML = `
+    ${renderTabBarHtml('walks')}
+    ${buildWalksTabHtml({
+      walkSessions,
+      distanceUnit: settings.pedometerDisplay.distanceUnit,
+      hasActiveWalk: Boolean(state.activeWalk),
+    })}
+  `;
+
+  bindTabBarEvents();
+  document.getElementById('walks-tab-record-btn')?.addEventListener('click', () => {
+    handleStartWalkClick().catch((err) => toast(err.message || 'GPS walk error', 'error'));
+  });
+  document.getElementById('walks-empty-start-btn')?.addEventListener('click', () => {
+    handleStartWalkClick().catch((err) => toast(err.message || 'GPS walk error', 'error'));
+  });
+}
+
+function renderWalkDetailRoute() {
+  destroyDetailMap();
+  if (chartResizeObserver) chartResizeObserver.disconnect();
+
+  const walkId = state.activeWalkId;
+  const session = walkId ? syncStore.doc.walkSessions?.[walkId] : null;
+  if (!session || session.deletedAt) {
+    viewEl.innerHTML = `
+      <div class="settings-page-head">
+        <a href="#/walks" class="btn btn-sm">← Walks</a>
+      </div>
+      <section class="card center" style="padding:28px;">
+        <h2>Walk not found</h2>
+        <p class="muted small">This walk may have been deleted or has not synced yet.</p>
+        <a href="#/walks" class="btn primary" style="margin-top:8px;">Back to Walks</a>
+      </section>
+    `;
+    return;
+  }
+
+  const settings = getNormalizedSettings();
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const cachedPoints = state.walkTrackCache.get(walkId) || [];
+
+  detailMapController = renderWalkDetailView(viewEl, {
+    session,
+    points: cachedPoints,
+    settings,
+    theme,
+    useSvg: state.preferSvgMap,
+    nativeBridge,
+    onToggleSvg(nextSvg) {
+      state.preferSvgMap = nextSvg;
+    },
+    onEditMeta(sess) {
+      openEditWalkMetaModal(sess);
+    },
+    async onUpdateStepLength(val, unit) {
+      await syncStore.commitSettings({
+        pedometerProfile: {
+          ...settings.pedometerProfile,
+          stepLength: val,
+          stepLengthUnit: unit,
+        },
+      });
+      toast(`Updated step length to ${val} ${unit === STEP_LENGTH_UNITS.INCH ? 'in' : 'cm'}`);
+      render();
+    },
+    onDeleteWalk(sess) {
+      openDeleteWalkConfirmModal(sess);
+    },
+    toast,
+  });
+
+  // Lazy-load full GPS track if not yet in memory cache
+  if (cachedPoints.length === 0) {
+    const token = ++walkTrackLoadToken;
+    syncStore.loadWalkTrack(walkId, { nativeBridge }).then((track) => {
+      if (token !== walkTrackLoadToken) return;
+      if (track?.points?.length > 0) {
+        state.walkTrackCache.set(walkId, track.points);
+        if (state.route === 'walk-detail' && state.activeWalkId === walkId) {
+          renderWalkDetailRoute();
+        }
+      }
+    }).catch(() => {});
+  }
+}
 
 function renderMainView() {
+  destroyDetailMap();
   const settings = getNormalizedSettings();
   const period = currentPeriodInfo(settings);
   const { summary, metricMeta, dayPoints, bars } = computeViewData(settings, period);
   const tracking = settings.pedometerTracking;
   const isNative = nativeBridge.isNativeAndroid();
+
+  // Trigger lazy precision load when viewing Day tab for a new date
+  if (state.route === 'day' && state.dayPrecision.dateKey !== state.anchorDateKey && !state.dayPrecision.loading) {
+    ensureDayPrecisionLoaded(state.anchorDateKey);
+  }
+
+  // Reconcile sparse minute buckets with hourly entry (handles manual 24-hour edits cleanly)
+  const dayEntry = state.route === 'day' ? getDayEntry(state.anchorDateKey) : null;
+  const rawMinuteBuckets = (state.route === 'day' && state.dayPrecision.dateKey === state.anchorDateKey)
+    ? state.dayPrecision.buckets
+    : [];
+  const reconciled = state.route === 'day'
+    ? reconcileHourlyWithMinutes(dayEntry, rawMinuteBuckets)
+    : { effectiveBuckets: [], manuallyAdjustedHours: new Set() };
+  const walkingBouts = state.route === 'day'
+    ? extractWalkingBouts(reconciled.effectiveBuckets, { minSteps: 30, maxGapMinutes: 2 })
+    : [];
+  const dayWalks = state.route === 'day' ? getWalksForDate(state.anchorDateKey) : [];
 
   const warningHtml = (state.nativeStatus.sensorWarning && !state.sensorWarningDismissed)
     ? `
@@ -541,12 +1207,35 @@ function renderMainView() {
     `;
   };
 
+  const granularityPillHtml = state.route === 'day' ? `
+    <div class="row" style="gap:6px;">
+      ${state.dayGranularity !== '1h' && reconciled.manuallyAdjustedHours.size > 0
+        ? `<span class="edited-hour-badge" title="Some hours were manually edited">${reconciled.manuallyAdjustedHours.size}h Edited</span>`
+        : ''}
+      <div class="granularity-pill" role="group" aria-label="Chart resolution">
+        <button type="button" class="gran-btn${state.dayGranularity === '1h' ? ' active' : ''}" data-gran="1h">1h</button>
+        <button type="button" class="gran-btn${state.dayGranularity === '15m' ? ' active' : ''}" data-gran="15m">15m</button>
+        <button type="button" class="gran-btn${state.dayGranularity === '1m' ? ' active' : ''}" data-gran="1m">1m</button>
+      </div>
+    </div>
+  ` : `<span class="chart-hint">Tap bar to inspect</span>`;
+
+  const dayActivityStripHtml = state.route === 'day'
+    ? buildDayActivityStripHtml({
+      dayWalks,
+      walkingBouts,
+      distanceUnit: settings.pedometerDisplay.distanceUnit,
+      hasMinuteData: rawMinuteBuckets.length > 0,
+      editedHoursCount: reconciled.manuallyAdjustedHours.size,
+    })
+    : '';
+
   const simDrawerHtml = !isNative ? `
     <section class="card sim-drawer" aria-label="Browser Dev Simulator">
       <div class="sim-head" id="sim-toggle-head" role="button" tabindex="0" aria-expanded="${state.simDrawerOpen}">
         <span class="sim-head-title">
           <span class="sim-badge">Dev Sim</span>
-          <span>Browser Pedometer Simulator</span>
+          <span>Browser Pedometer &amp; GPS Simulator</span>
         </span>
         <span class="muted small">${state.simDrawerOpen ? 'Hide ▾' : 'Show ▸'}</span>
       </div>
@@ -561,6 +1250,9 @@ function renderMainView() {
         <div class="sim-actions">
           <button type="button" class="btn btn-sm primary" data-sim-add="100">+100 steps</button>
           <button type="button" class="btn btn-sm" data-sim-add="1000">+1,000 steps</button>
+          ${state.activeWalk && state.activeWalk.status === 'recording'
+            ? '<button type="button" class="btn btn-sm primary" id="sim-fast-walk">+15s GPS Walk</button>'
+            : ''}
           <button type="button" class="btn btn-sm" id="sim-seed-week">Seed Sample Week</button>
           <button type="button" class="btn btn-sm" id="sim-toggle-hw">${state.capabilities.hasHardwareStepCounter ? 'Emulate Software-Only' : 'Emulate Hardware Sensor'}</button>
           <button type="button" class="btn btn-sm" id="sim-toggle-warn">${state.nativeStatus.sensorWarning ? 'Clear Warning' : 'Test Sensor Warning'}</button>
@@ -570,11 +1262,7 @@ function renderMainView() {
   ` : '';
 
   viewEl.innerHTML = `
-    <div class="ped-tabs" role="tablist" aria-label="Timeframe">
-      <button type="button" role="tab" class="ped-tab${state.route === 'day' ? ' active' : ''}" data-tab="day" aria-selected="${state.route === 'day'}">Day</button>
-      <button type="button" role="tab" class="ped-tab${state.route === 'week' ? ' active' : ''}" data-tab="week" aria-selected="${state.route === 'week'}">Week</button>
-      <button type="button" role="tab" class="ped-tab${state.route === 'month' ? ' active' : ''}" data-tab="month" aria-selected="${state.route === 'month'}">Month</button>
-    </div>
+    ${renderTabBarHtml(state.route)}
 
     <div class="date-nav-bar">
       <button type="button" class="btn icon" id="period-prev" title="Previous ${period.tabLabel}" aria-label="Previous ${period.tabLabel}">
@@ -594,7 +1282,7 @@ function renderMainView() {
     <section class="card chart-card" id="swipe-surface">
       <div class="chart-card-head">
         <span class="chart-metric-badge">${escapeHtml(metricMeta.label)} (${escapeHtml(metricMeta.unitLabel)})</span>
-        <span class="chart-hint">${state.route === 'day' ? 'Tap hour to inspect' : 'Tap bar to inspect'}</span>
+        ${granularityPillHtml}
       </div>
       <div class="chart-wrap" id="ped-chart-container"></div>
     </section>
@@ -635,6 +1323,8 @@ function renderMainView() {
       </div>
     </section>
 
+    ${dayActivityStripHtml}
+
     <section class="card tracking-control-card">
       <div class="tracking-status-col">
         <span class="tracking-pill${state.nativeStatus.isTracking ? ' is-active' : ''}">
@@ -643,20 +1333,36 @@ function renderMainView() {
         </span>
         <span class="tracking-mode-sub">${escapeHtml(modeLabel(tracking.trackingMode))} • ${escapeHtml(state.nativeStatus.activeSensorName || '')}</span>
       </div>
-      <button type="button" id="track-toggle-btn" class="track-toggle-btn ${state.nativeStatus.isTracking ? 'is-stop' : 'is-start'}">
-        ${state.nativeStatus.isTracking ? 'STOP' : 'START'}
-      </button>
+      <div class="tracking-actions-col">
+        ${state.activeWalk ? '' : `
+          <button type="button" id="record-walk-btn" class="record-walk-btn" title="Start an opt-in GPS walk session">
+            <span class="record-walk-dot" aria-hidden="true"></span>
+            <span>Record Walk</span>
+          </button>
+        `}
+        <button type="button" id="track-toggle-btn" class="track-toggle-btn ${state.nativeStatus.isTracking ? 'is-stop' : 'is-start'}">
+          ${state.nativeStatus.isTracking ? 'STOP' : 'START'}
+        </button>
+      </div>
     </section>
 
     ${simDrawerHtml}
   `;
 
   // Bind tabs
-  viewEl.querySelectorAll('.ped-tab').forEach((btn) => {
+  bindTabBarEvents();
+
+  // Bind Day granularity pill (1h | 15m | 1m)
+  viewEl.querySelectorAll('.gran-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const targetTab = btn.dataset.tab;
-      if (targetTab && targetTab !== state.route) {
-        location.hash = `#/${targetTab}`;
+      const nextGran = btn.dataset.gran;
+      if (nextGran && nextGran !== state.dayGranularity) {
+        state.dayGranularity = nextGran;
+        state.selectedChartIndex = null;
+        if (nextGran !== '1h' && state.dayPrecision.dateKey !== state.anchorDateKey) {
+          ensureDayPrecisionLoaded(state.anchorDateKey);
+        }
+        render();
       }
     });
   });
@@ -683,9 +1389,12 @@ function renderMainView() {
     });
   });
 
-  // Bind START / STOP
+  // Bind START / STOP & Record Walk
   document.getElementById('track-toggle-btn')?.addEventListener('click', () => {
     handleTrackingToggle().catch((err) => toast(err.message || 'Tracking error', 'error'));
+  });
+  document.getElementById('record-walk-btn')?.addEventListener('click', () => {
+    handleStartWalkClick().catch((err) => toast(err.message || 'GPS walk error', 'error'));
   });
 
   // Render SVG Chart + ResizeObserver
@@ -693,15 +1402,36 @@ function renderMainView() {
   const drawChart = () => {
     if (!chartContainer || !chartContainer.isConnected) return;
     if (state.route === 'day') {
-      renderDayCumulativeChart(chartContainer, {
-        points: dayPoints,
-        metricMeta,
-        selectedIndex: state.selectedChartIndex,
-        onSelect(idx) {
-          state.selectedChartIndex = idx;
-          drawChart();
-        },
-      });
+      if (state.dayGranularity === '1h') {
+        renderDayCumulativeChart(chartContainer, {
+          points: dayPoints,
+          metricMeta,
+          selectedIndex: state.selectedChartIndex,
+          onSelect(idx) {
+            state.selectedChartIndex = idx;
+            drawChart();
+          },
+        });
+      } else {
+        const isToday = state.anchorDateKey === getToday();
+        const now = new Date();
+        const maxMin = isToday ? Math.min(1440, now.getHours() * 60 + now.getMinutes() + 1) : 1440;
+        renderDayPrecisionChart(chartContainer, {
+          buckets: reconciled.effectiveBuckets,
+          binSizeMin: state.dayGranularity === '1m' ? 1 : 15,
+          profile: settings.pedometerProfile,
+          metricMeta,
+          metricIndex: state.selectedMetric,
+          distanceUnit: settings.pedometerDisplay.distanceUnit,
+          maxMinute: maxMin,
+          manuallyAdjustedHours: reconciled.manuallyAdjustedHours,
+          selectedIndex: state.selectedChartIndex,
+          onSelect(idx) {
+            state.selectedChartIndex = idx;
+            drawChart();
+          },
+        });
+      }
     } else {
       renderBarChart(chartContainer, {
         bars,
@@ -761,6 +1491,10 @@ function renderMainView() {
       });
     });
 
+    document.getElementById('sim-fast-walk')?.addEventListener('click', () => {
+      nativeBridge.simulatorAdvanceWalkSeconds?.(15);
+    });
+
     document.getElementById('sim-seed-week')?.addEventListener('click', async () => {
       const today = getToday();
       const batch = {};
@@ -785,10 +1519,14 @@ function renderMainView() {
           pedometerSource: 'simulator',
         });
         await nativeBridge.replaceNativeDayHourly(dk, hSteps, hDur);
+        const synthMin = synthesizeMinuteBucketsFromHourly(batch[dk]);
+        await nativeBridge.replaceDayMinuteBuckets?.(dk, synthMin);
+        await syncStore.commitMinuteBuckets(dk, synthMin, { merge: false, immediateSync: false });
       }
       await syncStore.commitEntries(batch);
+      state.dayPrecision.dateKey = null;
       render();
-      toast('Seeded 6 sample past days');
+      toast('Seeded 6 sample past days with 1-min precision');
     });
 
     document.getElementById('sim-toggle-hw')?.addEventListener('click', async () => {
@@ -1259,6 +1997,19 @@ function renderSettingsView() {
             </select>
           </div>
         </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>Walk Map Tiles</strong>
+            <p>Theme-aware map style for recorded GPS walks (auto-falls back to Clean SVG when offline).</p>
+          </div>
+          <div class="setting-ctrl">
+            <select id="set-map-tile-provider">
+              <option value="${MAP_TILE_PROVIDERS.CARTO}" ${display.mapTileProvider === MAP_TILE_PROVIDERS.CARTO ? 'selected' : ''}>CARTO Positron / Dark Matter</option>
+              <option value="${MAP_TILE_PROVIDERS.OSM}" ${display.mapTileProvider === MAP_TILE_PROVIDERS.OSM ? 'selected' : ''}>OpenStreetMap Standard</option>
+            </select>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -1380,6 +2131,17 @@ function renderSettingsView() {
           <div class="setting-ctrl">
             ${permBadge(perms.notificationsGranted)}
             <button type="button" class="btn btn-sm" id="perm-req-notif">Request</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>Location (Recorded Walks Only)</strong>
+            <p>Used only when you tap Record Walk; never polled in the background when idle.</p>
+          </div>
+          <div class="setting-ctrl">
+            ${permBadge(perms.locationFineGranted, perms.gpsProviderEnabled === false ? 'GPS Off' : 'Granted', 'Not granted')}
+            <button type="button" class="btn btn-sm" id="perm-req-location">Request</button>
           </div>
         </div>
 
@@ -1583,6 +2345,16 @@ function bindSettingsEvents(settings) {
     });
   });
 
+  document.getElementById('set-map-tile-provider')?.addEventListener('change', async (ev) => {
+    const provider = ev.target.value;
+    await syncStore.commitSettings({
+      pedometerDisplay: { mapTileProvider: provider },
+    });
+    const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    hudMapController?.setTheme(theme, provider);
+    detailMapController?.setTheme(theme, provider);
+  });
+
   // Personal Information (immediate update)
   const commitBio = async (patch) => {
     const merged = normalizeSettings({
@@ -1715,6 +2487,11 @@ function bindSettingsEvents(settings) {
     state.permissions = await nativeBridge.getPermissionsStatus();
     render();
   });
+  document.getElementById('perm-req-location')?.addEventListener('click', async () => {
+    await nativeBridge.requestLocationPermission?.();
+    state.permissions = await nativeBridge.getPermissionsStatus();
+    render();
+  });
   document.getElementById('perm-open-alarms')?.addEventListener('click', async () => {
     await nativeBridge.openExactAlarmSettings();
     state.permissions = await nativeBridge.getPermissionsStatus();
@@ -1827,8 +2604,13 @@ function closeModal() {
 // --- Share Action ---
 
 async function handleShare() {
-  if (state.route === 'settings') {
-    location.hash = `#/${state.lastMainTab}`;
+  if (state.route === 'walk-detail') {
+    document.getElementById('walk-detail-share-btn')?.click();
+    return;
+  }
+  if (state.route === 'settings' || state.route === 'walks') {
+    const target = state.lastMainTab === 'week' || state.lastMainTab === 'month' ? state.lastMainTab : 'day';
+    location.hash = `#/${target}`;
     await new Promise((r) => setTimeout(r, 40));
   }
   const settings = getNormalizedSettings();
@@ -1859,28 +2641,41 @@ async function handleShare() {
 // --- Routing & Render Dispatch ---
 
 function parseRoute() {
-  const raw = (location.hash || '#/day').replace(/^#\/?/, '').split('?')[0].toLowerCase();
-  if (raw === 'week' || raw === 'month' || raw === 'settings' || raw === 'day') {
-    return raw;
+  const raw = (location.hash || '#/day').replace(/^#\/?/, '').split('?')[0];
+  const lower = raw.toLowerCase();
+  if (lower === 'week' || lower === 'month' || lower === 'walks' || lower === 'settings' || lower === 'day') {
+    return { route: lower, walkId: null };
   }
-  return 'day';
+  const walkMatch = raw.match(/^walks\/([^/]+)$/i);
+  if (walkMatch) {
+    return { route: 'walk-detail', walkId: decodeURIComponent(walkMatch[1]) };
+  }
+  return { route: 'day', walkId: null };
 }
 
 function render() {
   if (state.route === 'settings') {
+    destroyDetailMap();
     renderSettingsView();
+  } else if (state.route === 'walks') {
+    renderWalksView();
+  } else if (state.route === 'walk-detail') {
+    renderWalkDetailRoute();
   } else {
     renderMainView();
   }
 }
 
 function onHashChange() {
-  const next = parseRoute();
-  if (next !== 'settings') state.lastMainTab = next;
-  if (next !== state.route) {
+  const parsed = parseRoute();
+  if (parsed.route === 'day' || parsed.route === 'week' || parsed.route === 'month' || parsed.route === 'walks') {
+    state.lastMainTab = parsed.route;
+  }
+  if (parsed.route !== state.route || parsed.walkId !== state.activeWalkId) {
     state.selectedChartIndex = null;
   }
-  state.route = next;
+  state.route = parsed.route;
+  state.activeWalkId = parsed.walkId;
   closeOverflowMenu();
   render();
 }
@@ -2000,6 +2795,10 @@ async function bootstrap() {
     if (remoteTheme === 'dark' || remoteTheme === 'light') {
       applyTheme(remoteTheme);
     }
+    const remoteMinDates = details?.remoteMinuteDates || [];
+    if (state.route === 'day' && remoteMinDates.includes(state.anchorDateKey)) {
+      ensureDayPrecisionLoaded(state.anchorDateKey, { forceRefresh: true });
+    }
     render();
   });
 
@@ -2036,6 +2835,21 @@ async function bootstrap() {
   const initialToday = getToday();
   liveStepThrottler.seed(initialToday, getDayEntry(initialToday).steps);
 
+  // Restore any active or crash-recovered GPS walk session
+  if (typeof nativeBridge.getActiveWalkSession === 'function') {
+    const activeWalkRes = await nativeBridge.getActiveWalkSession().catch(() => null);
+    if (activeWalkRes?.active && activeWalkRes.session) {
+      if (activeWalkRes.needsRecovery) {
+        state.recoveredWalk = activeWalkRes.session;
+      } else {
+        state.activeWalk = activeWalkRes.session;
+        const tr = await nativeBridge.getWalkTrack?.(activeWalkRes.session.sessionId || activeWalkRes.session.id).catch(() => null);
+        if (tr?.points?.length) state.activeWalk.points = tr.points;
+      }
+      renderWalkHudRoot();
+    }
+  }
+
   // Subscribe to native / simulator events
   nativeBridge.onStepUpdate(async (payload) => {
     const dk = payload.dateKey || getToday();
@@ -2049,10 +2863,53 @@ async function bootstrap() {
       state.nativeStatus.todaySteps = entry.steps;
       state.nativeStatus.todayDurationMs = entry.activeDurationMs;
       scheduleLiveStepCommit(dk, entry);
+      syncTodayMinuteBucketsNow({ immediate: false }).catch(() => {});
     } else {
       await syncStore.commitEntry(dk, entry);
     }
-    if (state.route !== 'settings' && !state.editModal) {
+    if (state.route !== 'settings' && state.route !== 'walk-detail' && !state.editModal) {
+      render();
+    }
+  });
+
+  nativeBridge.onWalkUpdate?.((livePayload) => {
+    if (!livePayload) return;
+    const prevPoints = Array.isArray(state.activeWalk?.points) ? state.activeWalk.points : [];
+    const incomingPoints = Array.isArray(livePayload.points) ? livePayload.points : null;
+    let nextPoints = prevPoints;
+    if (incomingPoints) {
+      nextPoints = incomingPoints;
+    } else if (livePayload.latestPoint) {
+      const last = prevPoints[prevPoints.length - 1];
+      if (!last || last.tsMs !== livePayload.latestPoint.tsMs) {
+        nextPoints = [...prevPoints, livePayload.latestPoint];
+      }
+    }
+
+    const statusChanged = !state.activeWalk || state.activeWalk.status !== livePayload.status;
+    state.activeWalk = {
+      ...state.activeWalk,
+      ...livePayload,
+      points: nextPoints,
+    };
+
+    if (statusChanged) {
+      renderWalkHudRoot();
+    } else {
+      patchActiveWalkHudDom(state.activeWalk, getNormalizedSettings().pedometerDisplay.distanceUnit);
+      hudMapController?.setPoints(nextPoints, { fitBounds: false });
+    }
+  });
+
+  nativeBridge.onWalkFinished?.(async (payload) => {
+    // Handles walks finished externally (e.g., from Android notification STOP action)
+    if (!state.activeWalk && !state.recoveredWalk) return;
+    state.activeWalk = null;
+    state.recoveredWalk = null;
+    renderWalkHudRoot();
+    if (!payload?.discarded && payload?.session) {
+      await syncStore.commitWalkSession(payload.session, payload.compactTrack || []);
+      await syncTodayMinuteBucketsNow({ immediate: true });
       render();
     }
   });
@@ -2129,6 +2986,25 @@ async function bootstrap() {
       }
     }
 
+    if (typeof nativeBridge.getActiveWalkSession === 'function') {
+      const activeWalkRes = await nativeBridge.getActiveWalkSession().catch(() => null);
+      if (activeWalkRes?.active && activeWalkRes.session) {
+        if (activeWalkRes.needsRecovery) {
+          state.activeWalk = null;
+          state.recoveredWalk = activeWalkRes.session;
+        } else {
+          state.recoveredWalk = null;
+          state.activeWalk = activeWalkRes.session;
+          const tr = await nativeBridge.getWalkTrack?.(activeWalkRes.session.sessionId || activeWalkRes.session.id).catch(() => null);
+          if (tr?.points?.length) state.activeWalk.points = tr.points;
+        }
+      } else {
+        state.activeWalk = null;
+        state.recoveredWalk = null;
+      }
+      renderWalkHudRoot();
+    }
+
     render();
   });
 
@@ -2140,8 +3016,12 @@ async function bootstrap() {
   });
 
   // Render initial route
-  state.route = parseRoute();
-  if (state.route !== 'settings') state.lastMainTab = state.route;
+  const initialParsed = parseRoute();
+  state.route = initialParsed.route;
+  state.activeWalkId = initialParsed.walkId;
+  if (state.route === 'day' || state.route === 'week' || state.route === 'month' || state.route === 'walks') {
+    state.lastMainTab = state.route;
+  }
   render();
 }
 
